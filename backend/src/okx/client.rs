@@ -108,7 +108,7 @@ impl OkxRestClient {
             "{API_PREFIX}/market/candles?instId={}&bar={}&limit=1",
             inst_id, DEFAULT_TICKER_BAR
         );
-        let response: CandleResponse = self.get(&path, None).await?;
+        let response: CandleResponse = self.get_public(&path).await?;
         let mut data_iter = response.data.into_iter();
         let candle = data_iter
             .next()
@@ -170,7 +170,7 @@ impl OkxRestClient {
         }
         append_query_param(&mut path, "limit", &limit.to_string());
 
-        let response: CandleResponse = self.get(&path, None).await?;
+        let response: CandleResponse = self.get_public(&path).await?;
         let candles = response
             .data
             .iter()
@@ -271,6 +271,23 @@ impl OkxRestClient {
     {
         tracing::debug!("OKX GET {}", path_and_query);
         let builder = self.prepare_request(Method::GET, path_and_query, body)?;
+        self.execute(builder).await
+    }
+
+    /// 内部方法：发送不带认证头的 GET 请求（用于公开行情接口）
+    ///
+    /// `market/candles`、`market/history-candles` 等公开接口无需签名；
+    /// 不带认证头可以避免 API Key 的 IP 白名单限制影响行情拉取。
+    async fn get_public<T>(&self, path_and_query: &str) -> Result<T>
+    where
+        T: DeserializeOwned,
+    {
+        tracing::debug!("OKX GET (public) {}", path_and_query);
+        let url = format!("{}{}", self.base_url, path_and_query);
+        let builder = self
+            .http
+            .request(Method::GET, url)
+            .header(CONTENT_TYPE, "application/json");
         self.execute(builder).await
     }
 
