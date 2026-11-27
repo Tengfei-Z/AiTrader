@@ -140,6 +140,52 @@ impl OkxRestClient {
         })
     }
 
+    /// 获取历史 K 线数据（分页）
+    ///
+    /// 对应 OKX `GET /api/v5/market/history-candles`，单页最多返回 100 条，
+    /// 适合拉取较久远的数据（近三年量级的回补）。
+    ///
+    /// # 参数
+    /// - `inst_id`: 产品ID，例如 "BTC-USDT-SWAP"
+    /// - `bar`: K线周期，例如 "1m"、"5m"、"15m"、"1H"、"1D"
+    /// - `after`: 可选的 Unix 毫秒时间戳，返回早于该时间的数据（向前翻页游标）
+    /// - `limit`: 单页条数，最大 100
+    pub async fn get_history_candles(
+        &self,
+        inst_id: &str,
+        bar: &str,
+        after: Option<i64>,
+        limit: i64,
+    ) -> Result<Vec<super::models::Candle>> {
+        #[derive(serde::Deserialize)]
+        struct CandleResponse {
+            data: Vec<Vec<String>>,
+        }
+
+        let mut path = format!("{API_PREFIX}/market/history-candles");
+        append_query_param(&mut path, "instId", inst_id);
+        append_query_param(&mut path, "bar", bar);
+        if let Some(after_ts) = after {
+            append_query_param(&mut path, "after", &after_ts.to_string());
+        }
+        append_query_param(&mut path, "limit", &limit.to_string());
+
+        let response: CandleResponse = self.get(&path, None).await?;
+        let candles = response
+            .data
+            .iter()
+            .map(|row| super::models::Candle::from_row(row))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        tracing::trace!(
+            "成功获取 {} 的 {} 历史K线 {} 条",
+            inst_id,
+            bar,
+            candles.len()
+        );
+        Ok(candles)
+    }
+
     /// 获取账户余额信息
     ///
     /// 返回账户的资产余额、可用余额、冻结金额、权益等信息

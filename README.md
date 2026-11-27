@@ -153,12 +153,24 @@ AiTrader 是一个围绕 OKX 生态打造的量化交易平台。系统将「交
    - 打开前端查看账户/行情，并在“策略对话”中触发一次手动运行。
    - 观察 `backend/log/api-server.log` 中的触发日志，确认三种触发模式行为符合预期。
 
+## K 线数据同步
+
+服务启动时及每隔一小时（`KLINE_SYNC_INTERVAL_SECS`，默认 3600 秒），后台会自动从 OKX 拉取 1m/5m/15m K 线数据写入 `klines` 表（主键 `inst_id, bar, ts`，幂等 upsert），并删除超出保留期的过期数据：
+
+- **数据范围**：`KLINE_BARS`（默认 `1m,5m,15m`），每个品种回补 `KLINE_RETENTION_DAYS`（默认 1095 天 = 3 年）。
+- **增量机制**：首次运行为全量回补（1m 约 160 万根，按 100 根/页翻页 + 限速，需数十分钟）；之后每轮只增量拉取缺口，秒级完成。
+- **数据清理**：每轮同步结束统一 `DELETE` 早于保留期的数据，保证磁盘占用稳定。
+- **开关**：`KLINE_SYNC_ENABLED=true`（默认开启，设为 false 可关闭）。
+
+> 首次回补日志会持续输出各品种各周期的进度，可在 `backend/log/api-server.log` 中观察。
+
 ## 配置速览
 
 - `OKX_INST_IDS`：需要跟踪/下单的合约列表（逗号分隔，默认 `BTC-USDT-SWAP`）。
 - `STRATEGY_SCHEDULE_ENABLED` / `STRATEGY_SCHEDULE_INTERVAL_SECS`：定时触发开关与兜底周期（秒）。
 - `STRATEGY_VOL_TRIGGER_ENABLED` / `STRATEGY_VOL_THRESHOLD_BPS` / `STRATEGY_VOL_WINDOW_SECS`：波动触发开关、阈值（bps）与冷却/观察窗口（秒）。
 - `STRATEGY_MANUAL_TRIGGER_ENABLED`：前端是否显示手动触发按钮。
+- `KLINE_SYNC_ENABLED` / `KLINE_BARS` / `KLINE_RETENTION_DAYS` / `KLINE_SYNC_INTERVAL_SECS`：K 线同步开关、周期列表（默认 `1m,5m,15m`）、保留天数（默认 1095 = 3 年）与同步间隔（默认 3600 秒）。
 - `INITIAL_EQUITY` 与 `BALANCE_SNAPSHOT_*`：前端基线与账户快照写入阈值。
 - `DATABASE_URL`、`RESET_DATABASE`：PostgreSQL 连接与重置策略。
 

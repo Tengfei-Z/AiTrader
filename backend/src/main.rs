@@ -8,6 +8,7 @@ use tokio::time::Instant;
 
 mod agent_subscriber;
 mod db;
+mod kline_sync;
 mod okx;
 mod order_sync;
 mod routes;
@@ -91,6 +92,14 @@ async fn main() -> Result<()> {
         tokio::spawn(async move {
             run_strategy_scheduler_loop(interval, scheduler_client).await;
         });
+    }
+    if CONFIG.kline_sync_enabled() {
+        match app_state.okx_client.clone() {
+            Some(kline_client) => {
+                tokio::spawn(async move { kline_sync::run_kline_sync_loop(kline_client).await });
+            }
+            None => warn!("KLINE_SYNC_ENABLED 已开启但 OKX 客户端不可用，跳过K线同步任务"),
+        }
     }
 
     let bind_addr = settings

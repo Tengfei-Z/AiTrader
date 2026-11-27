@@ -25,6 +25,71 @@ pub struct Ticker {
     pub ts: String,
 }
 
+/// K 线（蜡烛图）数据
+///
+/// 对应 OKX `/market/candles` 与 `/market/history-candles` 返回的行数据：
+/// `[ts, o, h, l, c, vol, volCcy, volCcyQuote, confirm]`
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
+pub struct Candle {
+    /// 开盘时间 (Unix 毫秒时间戳)
+    pub ts: i64,
+    /// 开盘价
+    pub open: f64,
+    /// 最高价
+    pub high: f64,
+    /// 最低价
+    pub low: f64,
+    /// 收盘价
+    pub close: f64,
+    /// 成交量（张数）
+    pub vol: f64,
+    /// 成交额（计价货币）
+    pub vol_ccy: f64,
+}
+
+impl Candle {
+    /// 将 OKX 返回的字符串数组解析为 Candle
+    ///
+    /// 行格式: [ts, o, h, l, c, vol, volCcy, volCcyQuote, confirm]
+    pub fn from_row(row: &[String]) -> Result<Self, OkxError> {
+        if row.len() < 7 {
+            return Err(OkxError::EmptyResponse(format!(
+                "candle 行字段不足: 期望至少 7 列, 实际 {} 列",
+                row.len()
+            )));
+        }
+
+        let parse_f64 = |idx: usize, field: &str| -> Result<f64, OkxError> {
+            row[idx].trim().parse::<f64>().map_err(|err| {
+                OkxError::Deserialize(anyhow::anyhow!(
+                    "candle 第 {idx} 列 ({field}) 解析失败: '{value}': {err}",
+                    idx = idx,
+                    field = field,
+                    value = row[idx]
+                ))
+            })
+        };
+
+        let ts = row[0].trim().parse::<i64>().map_err(|err| {
+            OkxError::Deserialize(anyhow::anyhow!(
+                "candle 时间戳解析失败: '{}': {}",
+                row[0],
+                err
+            ))
+        })?;
+
+        Ok(Self {
+            ts,
+            open: parse_f64(1, "open")?,
+            high: parse_f64(2, "high")?,
+            low: parse_f64(3, "low")?,
+            close: parse_f64(4, "close")?,
+            vol: parse_f64(5, "vol")?,
+            vol_ccy: parse_f64(6, "volCcy")?,
+        })
+    }
+}
+
 /// Create OKX-compliant signature for signed requests.
 pub fn sign_request(
     timestamp: &str,

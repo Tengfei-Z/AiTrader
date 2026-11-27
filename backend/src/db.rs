@@ -488,6 +488,23 @@ fn table_creation_statements(schema: &str) -> Vec<String> {
             );",
             schema = schema,
         ),
+        // 7. 创建 K 线数据表（1m/5m/15m 等周期的历史行情）
+        //    主键 (inst_id, bar, ts) 保证同一根 K 线只存一份，支持幂等 upsert
+        format!(
+            "CREATE TABLE IF NOT EXISTS {schema}.klines (
+                inst_id   TEXT NOT NULL,
+                bar       TEXT NOT NULL,
+                ts        TIMESTAMPTZ NOT NULL,
+                open      NUMERIC(20, 8) NOT NULL,
+                high      NUMERIC(20, 8) NOT NULL,
+                low       NUMERIC(20, 8) NOT NULL,
+                close     NUMERIC(20, 8) NOT NULL,
+                vol       NUMERIC(24, 8) NOT NULL DEFAULT 0,
+                vol_ccy   NUMERIC(24, 8) NOT NULL DEFAULT 0,
+                PRIMARY KEY (inst_id, bar, ts)
+            );",
+            schema = schema,
+        ),
     ]
 }
 
@@ -1376,4 +1393,155 @@ pub async fn insert_balance_snapshot(snapshot: BalanceSnapshotInsert) -> Result<
         .await?;
 
     Ok(())
+}
+
+/// K 线写入载荷（用于批量写入数据库）
+#[derive(Debug, Clone)]
+pub struct KlineInsert {
+    /// 产品ID，例如 "BTC-USDT-SWAP"
+    pub inst_id: String,
+    /// K线周期，例如 "1m"、"5m"、"15m"
+    pub bar: String,
+    /// 开盘时间
+    pub ts: DateTime<Utc>,
+    /// 开盘价
+    pub open: f64,
+    /// 最高价
+    pub high: f64,
+    /// 最低价
+    pub low: f64,
+    /// 收盘价
+    pub close: f64,
+    /// 成交量（张数）
+    pub vol: f64,
+    /// 成交额（计价货币）
+    pub vol_ccy: f64,
+}
+
+/// 查询指定产品与周期的最新一根 K 线的开盘时间
+pub async fn latest_kline_ts(inst_id: &str, bar: &str) -> Result<Option<DateTime<Utc>>> {
+    let DatabaseSettings { url, schema } = database_settings();
+
+    let url = match url {
+        Some(url) => url,
+        None => {
+            warn!("未配置数据库连接字符串，无法查询K线");
+            return Err(anyhow!("missing database url"));
+        }
+    };
+
+    let client = connect_client(&url).await?;
+    let sql = format!(
+        "SELECT max(ts) AS latest FROM {schema}.klines WHERE inst_id = $1 AND bar = $2;",
+        schema = schema
+    );
+    let row = client.query_one(&sql, &[&inst_id, &bar]).await?;
+
+    Ok(row.try_get::<_, Option<DateTime<Utc>>>("latest")?)
+}
+
+/// 批量写入 K 线数据（幂等 upsert）
+///
+/// 主键冲突时覆盖更新 OHLCV，保证同一根 K 线（尤其是未收线的最新一根）
+/// 在下一轮同步时能被刷新。返回受影响的行数。
+pub async fn insert_klines(rows: &[KlineInsert]) -> Result<u64> {
+    if rows.is_empty() {
+        return Ok(0);
+    }
+
+    let DatabaseSettings { url, schema } = database_settings();
+
+    let url = match url {
+        Some(url) => url,
+        None => {
+            warn!("未配置数据库连接字符串，无法写入K线数据");
+            return Err(anyhow!("missing database url"));
+        }
+    };
+
+    let client = connect_client(&url).await?;
+
+    // PostgreSQL 单条语句最多 65535 个参数，每行 9 个参数，
+    // 这里按 1000 行分块（9000 个参数），留出充足余量
+    const CHUNK_SIZE: usize = 1000;
+    let mut affected = 0u64;
+
+    for chunk in rows.chunks(CHUNK_SIZE) {
+        let mut sql = format!(
+            "INSERT INTO {schema}.klines (inst_id, bar, ts, open, high, low, close, vol, vol_ccy) VALUES ",
+            schema = schema
+        );
+        let mut params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = Vec::new();
+
+        for (idx, row) in chunk.iter().enumerate() {
+            if idx > 0 {
+                sql.push_str(", ");
+            }
+            let base = idx * 9;
+            sql.push_str(&format!(
+                "(${}, ${}, ${}, (${}::double precision)::numeric(20, 8), \
+                  (${}::double precision)::numeric(20, 8), \
+                  (${}::double precision)::numeric(20, 8), \
+                  (${}::double precision)::numeric(20, 8), \
+                  (${}::double precision)::numeric(24, 8), \
+                  (${}::double precision)::numeric(24, 8))",
+                base + 1,
+                base + 2,
+                base + 3,
+                base + 4,
+                base + 5,
+                base + 6,
+                base + 7,
+                base + 8,
+                base + 9
+            ));
+            params.extend_from_slice(&[
+                &row.inst_id,
+                &row.bar,
+                &row.ts,
+                &row.open,
+                &row.high,
+                &row.low,
+                &row.close,
+                &row.vol,
+                &row.vol_ccy,
+            ]);
+        }
+
+        sql.push_str(
+            " ON CONFLICT (inst_id, bar, ts) DO UPDATE SET
+                open = EXCLUDED.open,
+                high = EXCLUDED.high,
+                low = EXCLUDED.low,
+                close = EXCLUDED.close,
+                vol = EXCLUDED.vol,
+                vol_ccy = EXCLUDED.vol_ccy;",
+        );
+
+        affected += client.execute(&sql, &params).await?;
+    }
+
+    Ok(affected)
+}
+
+/// 删除指定时间之前的过期 K 线数据，返回删除的行数
+pub async fn delete_klines_before(cutoff: DateTime<Utc>) -> Result<u64> {
+    let DatabaseSettings { url, schema } = database_settings();
+
+    let url = match url {
+        Some(url) => url,
+        None => {
+            warn!("未配置数据库连接字符串，无法清理过期K线数据");
+            return Err(anyhow!("missing database url"));
+        }
+    };
+
+    let client = connect_client(&url).await?;
+    let sql = format!(
+        "DELETE FROM {schema}.klines WHERE ts < $1;",
+        schema = schema
+    );
+    let affected = client.execute(&sql, &[&cutoff]).await?;
+
+    Ok(affected)
 }

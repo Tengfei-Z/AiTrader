@@ -59,6 +59,14 @@ pub struct AppConfig {
     pub strategy_vol_threshold_bps: u64,
     #[serde(default = "default_strategy_vol_window_secs")]
     pub strategy_vol_window_secs: u64,
+    #[serde(default = "default_kline_sync_enabled")]
+    pub kline_sync_enabled: bool,
+    #[serde(default = "default_kline_bars")]
+    pub kline_bars: Vec<String>,
+    #[serde(default = "default_kline_retention_days")]
+    pub kline_retention_days: u64,
+    #[serde(default = "default_kline_sync_interval_secs")]
+    pub kline_sync_interval_secs: u64,
 }
 
 impl AppConfig {
@@ -128,6 +136,23 @@ impl AppConfig {
             .filter(|value| *value > 0)
             .unwrap_or_else(default_strategy_vol_window_secs);
 
+        let kline_sync_enabled = env_bool("KLINE_SYNC_ENABLED", true);
+        let kline_bars = env::var("KLINE_BARS")
+            .ok()
+            .map(|raw| parse_kline_bars(&raw))
+            .and_then(|list| if list.is_empty() { None } else { Some(list) })
+            .unwrap_or_else(default_kline_bars);
+        let kline_retention_days = env::var("KLINE_RETENTION_DAYS")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .filter(|value| *value > 0)
+            .unwrap_or_else(default_kline_retention_days);
+        let kline_sync_interval_secs = env::var("KLINE_SYNC_INTERVAL_SECS")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .filter(|value| *value > 0)
+            .unwrap_or_else(default_kline_sync_interval_secs);
+
         Ok(Self {
             okx_http_max_retries,
             okx_http_retry_backoff_secs,
@@ -147,6 +172,10 @@ impl AppConfig {
             strategy_vol_trigger_enabled,
             strategy_vol_threshold_bps,
             strategy_vol_window_secs,
+            kline_sync_enabled,
+            kline_bars,
+            kline_retention_days,
+            kline_sync_interval_secs,
         })
     }
 
@@ -211,6 +240,22 @@ impl AppConfig {
 
     pub fn strategy_vol_window_secs(&self) -> u64 {
         self.strategy_vol_window_secs
+    }
+
+    pub fn kline_sync_enabled(&self) -> bool {
+        self.kline_sync_enabled
+    }
+
+    pub fn kline_bars(&self) -> &[String] {
+        &self.kline_bars
+    }
+
+    pub fn kline_retention_days(&self) -> u64 {
+        self.kline_retention_days
+    }
+
+    pub fn kline_sync_interval_secs(&self) -> u64 {
+        self.kline_sync_interval_secs
     }
 
     pub fn initial_equity_env_override(&self) -> Option<f64> {
@@ -286,6 +331,22 @@ fn default_strategy_vol_window_secs() -> u64 {
     60
 }
 
+fn default_kline_sync_enabled() -> bool {
+    true
+}
+
+fn default_kline_bars() -> Vec<String> {
+    vec!["1m".to_string(), "5m".to_string(), "15m".to_string()]
+}
+
+fn default_kline_retention_days() -> u64 {
+    1095
+}
+
+fn default_kline_sync_interval_secs() -> u64 {
+    3600
+}
+
 fn env_bool(key: &str, default: bool) -> bool {
     match env::var(key) {
         Ok(value) => {
@@ -344,4 +405,27 @@ fn parse_okx_inst_ids(value: &str) -> Vec<String> {
         .filter(|entry| !entry.is_empty())
         .map(|entry| entry.to_uppercase())
         .collect()
+}
+
+/// 解析 K 线周期列表（逗号分隔），并校验是否为 OKX 支持的周期
+///
+/// OKX bar 取值区分大小写：分钟为小写 "m"，小时为大写 "H"，天为大写 "D"
+fn parse_kline_bars(value: &str) -> Vec<String> {
+    const SUPPORTED_BARS: &[&str] = &[
+        "1m", "3m", "5m", "15m", "30m", "1H", "2H", "4H", "6H", "12H", "1D", "1W",
+    ];
+
+    let mut seen = std::collections::HashSet::new();
+    let mut bars = Vec::new();
+    for entry in value.split(',').map(|entry| entry.trim()) {
+        if entry.is_empty() || !seen.insert(entry.to_string()) {
+            continue;
+        }
+        if SUPPORTED_BARS.contains(&entry) {
+            bars.push(entry.to_string());
+        } else {
+            tracing::warn!(bar = %entry, "不支持的K线周期，已忽略");
+        }
+    }
+    bars
 }
