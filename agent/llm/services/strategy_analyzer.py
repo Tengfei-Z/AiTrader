@@ -13,7 +13,7 @@ from ...mcp.server import call_tool, get_tools_schema
 from ..schemas.analysis import AnalysisRequest, AnalysisResponse
 from ..schemas.chat import ChatMessage
 from .conversation_manager import conversation_manager
-from .deepseek_client import deepseek_client
+from .llm_client import llm_client
 
 logger = get_logger(__name__)
 
@@ -158,11 +158,11 @@ class StrategyAnalyzer:
 
         async def _dispatch_chat() -> dict[str, Any]:
             logger.info(
-                "deepseek_analysis_dispatch",
+                "llm_analysis_dispatch",
                 history=len(history),
                 symbol=request.symbol,
             )
-            return await deepseek_client.chat_completion(
+            return await llm_client.chat_completion(
                 messages,
                 temperature=0.4,
                 tools=tools_schema,

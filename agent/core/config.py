@@ -30,9 +30,20 @@ class AgentSettings(BaseSettings):
     agent_host: str = Field("0.0.0.0", description="FastAPI bind host")
     agent_port: int = Field(8001, description="FastAPI bind port")
 
-    deepseek_api_key: SecretStr = Field(..., description="DeepSeek API key")
-    deepseek_api_base: AnyHttpUrl = Field(
-        "https://api.deepseek.com/", description="DeepSeek API endpoint"
+    llm_api_key: SecretStr = Field(
+        ...,
+        validation_alias=AliasChoices("LLM_API_KEY", "DEEPSEEK_API_KEY"),
+        description="LLM API key (OpenAI-compatible endpoint)",
+    )
+    llm_api_base: AnyHttpUrl = Field(
+        "https://api2.onescience.store/v1",
+        validation_alias=AliasChoices("LLM_API_BASE", "DEEPSEEK_API_BASE"),
+        description="LLM OpenAI-compatible base URL",
+    )
+    llm_model: str = Field(
+        "GLM-5.3-Flash",
+        validation_alias=AliasChoices("LLM_MODEL", "DEEPSEEK_MODEL"),
+        description="Chat model name",
     )
 
     okx_api_key: SecretStr = Field(..., description="OKX API key")

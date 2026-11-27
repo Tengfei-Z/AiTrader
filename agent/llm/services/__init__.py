@@ -1,14 +1,14 @@
 """Service layer exports."""
 
 from .conversation_manager import conversation_manager, ConversationManager
-from .deepseek_client import deepseek_client, DeepSeekClient
+from .llm_client import llm_client, LLMClient
 from .strategy_analyzer import strategy_analyzer, StrategyAnalyzer
 
 __all__ = [
     "conversation_manager",
     "ConversationManager",
-    "deepseek_client",
-    "DeepSeekClient",
+    "llm_client",
+    "LLMClient",
     "strategy_analyzer",
     "StrategyAnalyzer",
 ]

@@ -25,7 +25,8 @@ async def lifespan(app: FastAPI):
         log_level=settings.log_level,
         agent_host=settings.agent_host,
         agent_port=settings.agent_port,
-        deepseek_base=str(settings.deepseek_api_base),
+        llm_base=str(settings.llm_api_base),
+        llm_model=settings.llm_model,
         okx_base=str(settings.okx_base_url),
     )
     logger.info(
