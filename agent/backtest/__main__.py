@@ -1105,10 +1105,14 @@ def main() -> None:
             parser.error(f"{STRUCTURAL_STOP_10X_PROFILE} requires --silver-bullet and --position-tiers")
         leverage = args.cross_leverage
         if args.cross_risk_fraction is not None or (
-            leverage is not None and (not leverage.is_finite() or leverage != STRUCTURAL_STOP_10X_LEVERAGE)
+            leverage is not None and (not leverage.is_finite() or leverage < 1)
         ):
-            parser.error(f"{STRUCTURAL_STOP_10X_PROFILE} uses full available equity at 10x cross leverage")
-        args.cross_leverage = STRUCTURAL_STOP_10X_LEVERAGE
+            parser.error(
+                f"{STRUCTURAL_STOP_10X_PROFILE} uses full available equity at a fixed cross leverage"
+                f" (default {STRUCTURAL_STOP_10X_LEVERAGE}x, override with --cross-leverage)"
+            )
+        if leverage is None:
+            args.cross_leverage = STRUCTURAL_STOP_10X_LEVERAGE
     uses_smt = args.silver_bullet and silver_rules.smt_mode is not None
     if uses_smt != (args.smt_reference is not None):
         parser.error("--smt-reference is required by, and applies only to, Silver Bullet SMT profiles")
