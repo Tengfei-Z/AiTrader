@@ -219,8 +219,8 @@ async def main() -> None:
     EVENT_LOG.parent.mkdir(parents=True, exist_ok=True)
     state = json.loads(STATE_PATH.read_text()) if STATE_PATH.exists() else {}
     last_ts: int | None = state.get("last_bar_ms")
-    begin = (last_ts + MINUTE) if last_ts else (utc_ms() - args.warmup_days * 86_400_000)
-    begin -= begin % MINUTE
+    warmup_begin = utc_ms() - args.warmup_days * 86_400_000
+    warmup_begin -= warmup_begin % MINUTE
 
     async with httpx.AsyncClient(base_url=BASE_URL, timeout=20,
                                  headers={"User-Agent": "Mozilla/5.0"}) as public:
@@ -229,12 +229,6 @@ async def main() -> None:
         contract = spec_response["data"][0]
         tiers = (await public.get("/api/v5/public/position-tiers", params={
             "instType": "SWAP", "tdMode": "cross", "instFamily": "BTC-USDT"})).json()["data"]
-        rows = await fetch_confirmed_candles(public, begin)
-    if not rows:
-        print("没有新的已确认分钟线；退出", flush=True)
-        return
-    print(f"contract {contract['instId']} tick {contract['tickSz']} lot {contract['lotSz']}; "
-          f"{len(rows)} 分钟自 {iso(int(rows[0][0]))}", flush=True)
 
     tick = Decimal(contract["tickSz"])
     contract_spec = Contract(tick, Decimal(contract["lotSz"]), Decimal(contract["minSz"]),
@@ -242,8 +236,6 @@ async def main() -> None:
     margin = CrossMarginSizing.from_position_tiers(args.leverage, tiers)
     replay = SilverBulletReplay(contract_spec, Costs(), args.paper_equity, ICT_TIDE_RULES,
                                 cross_margin=margin)
-    replay.begin_risk_month(int(rows[0][0]) // 86_400_000 * 86_400_000)
-    replay.month_equity[int(rows[0][0]) // 86_400_000 * 86_400_000] = args.paper_equity
 
     settings = get_settings()
     print(f"OKX simulated={settings.okx_use_simulated} orders={'OFF(试运行)' if args.no_orders else 'ON'}",
@@ -258,33 +250,34 @@ async def main() -> None:
             mirror.record({"mirror": "set_leverage_failed", "error": str(error)})
             print(f"警告：模拟盘杠杆设置失败（{error}）；继续以纸面模式运行", flush=True)
 
-    # 预热：全部分钟进入 replay 建结构；启用点为最后一根（实测自当前时刻开始）。
-    bars = [bar_from_row(row, tick) for row in rows]
-    run_replay(replay, bars, enabled_from=bars[-1].ts)
-    await mirror.handle_events(replay, 0)
-    last_ts = bars[-1].ts
-    equity = replay.equity_at_close(bars[-1].close)
-    STATE_PATH.write_text(json.dumps({"last_bar_ms": last_ts, "equity": str(equity)}, default=str))
-    print(f"预热完成 {len(bars)} 根；纸面权益 {equity} USDT；事件 {len(replay.events)} 条", flush=True)
-
-    # 常驻轮询。
+    # 主循环：每轮拉取「预热窗（首轮）或自上次进度（后续）」的已确认分钟线，
+    # 处理、镜像、持久化。重启时总是重建 21 天结构，仅对超出 last_bar_ms 的分钟启用。
+    poll_begin = warmup_begin if last_ts is None else last_ts + MINUTE
     while True:
-        await asyncio.sleep(args.poll_seconds)
         async with httpx.AsyncClient(base_url=BASE_URL, timeout=20,
                                      headers={"User-Agent": "Mozilla/5.0"}) as public:
-            rows = await fetch_confirmed_candles(public, last_ts + MINUTE)
-        if not rows:
-            continue
-        bars = [bar_from_row(row, tick) for row in rows]
-        start_index = len(replay.events)
-        run_replay(replay, bars, enabled_from=0)
-        await mirror.handle_events(replay, start_index)
-        last_ts = bars[-1].ts
-        equity = replay.equity_at_close(bars[-1].close)
-        STATE_PATH.write_text(json.dumps({"last_bar_ms": last_ts, "equity": str(equity)}, default=str))
-        print(f"[{datetime.now(tz=UTC).isoformat()}] +{len(bars)} 分钟  权益 {equity}  "
-              f"持仓 {'OPEN' if replay.position else 'flat'}  挂单 {'PENDING' if replay.order else '-'}",
-              flush=True)
+            rows = await fetch_confirmed_candles(public, poll_begin)
+        if rows:
+            bars = [bar_from_row(row, tick) for row in rows]
+            new_bar = last_ts is None or bars[-1].ts > last_ts
+            if new_bar:
+                first_day = bars[0].ts // 86_400_000 * 86_400_000
+                if replay.month_equity.get(first_day) is None:
+                    replay.begin_risk_month(first_day)
+                    replay.month_equity[first_day] = args.paper_equity
+                enabled_from = last_ts if last_ts is not None else bars[-1].ts
+                start_index = len(replay.events)
+                run_replay(replay, bars, enabled_from=enabled_from)
+                await mirror.handle_events(replay, start_index)
+                last_ts = bars[-1].ts
+                equity = replay.equity_at_close(bars[-1].close)
+                STATE_PATH.write_text(json.dumps({"last_bar_ms": last_ts, "equity": str(equity)},
+                                                 default=str))
+                print(f"[{datetime.now(tz=UTC).isoformat()}] +{len(bars)} 分钟  权益 {equity}  "
+                      f"持仓 {'OPEN' if replay.position else 'flat'}  "
+                      f"挂单 {'PENDING' if replay.order else '-'}", flush=True)
+        poll_begin = (last_ts + MINUTE) if last_ts is not None else warmup_begin
+        await asyncio.sleep(args.poll_seconds)
 
 
 if __name__ == "__main__":
