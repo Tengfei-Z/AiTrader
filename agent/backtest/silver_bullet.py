@@ -115,6 +115,12 @@ class SilverBulletRules:
     lock_monthly_targets: bool = False
     monthly_buffer_risk: Decimal = Decimal("0.20")
     monthly_retained_gain: Decimal = Decimal("0.40")
+    # 月内动态杠杆：月度平仓权益跌破月初权益的该比例后，当月剩余挂单改用 cut 杠杆；
+    # 升至 win 触发比例后改用 win 杠杆。None 表示不启用。
+    monthly_loss_cut: Decimal | None = None
+    monthly_cut_leverage: Decimal = Decimal(1)
+    monthly_win_trigger: Decimal | None = None
+    monthly_win_leverage: Decimal | None = None
     fvg_stop: FVGStopRules | None = None
     liquidity_draw: bool = False
     sweep_lookback_bars: int = 0
@@ -293,6 +299,19 @@ class SilverBulletRules:
             not self.protect_entry_at_net_r.is_finite() or self.protect_entry_at_net_r <= 0
         ):
             raise ValueError("The break-even protection trigger must be a finite positive R")
+        for name, value in (("monthly loss cut", self.monthly_loss_cut),
+                            ("monthly win trigger", self.monthly_win_trigger)):
+            if value is not None and (not value.is_finite() or value <= 0):
+                raise ValueError(f"The {name} must be a finite positive fraction")
+        if self.monthly_loss_cut is None and (self.monthly_win_trigger is not None):
+            raise ValueError("The monthly win trigger requires a monthly loss cut")
+        for name, value in (("monthly cut leverage", self.monthly_cut_leverage),
+                            ("monthly win leverage", self.monthly_win_leverage)):
+            if (self.monthly_loss_cut is not None
+                    and (not value.is_finite() or not 1 <= value <= 100)):
+                raise ValueError(f"The {name} must be between 1 and 100")
+        if (self.monthly_win_trigger is not None) != (self.monthly_win_leverage is not None):
+            raise ValueError("The monthly win trigger and leverage must be set together")
 
     @property
     def flat_at_ny_close(self) -> bool:
@@ -1112,6 +1131,7 @@ class SilverBulletReplay(Replay):
             self.use_split_reward_for_entry = True
         self.first_day = 0
         self.begin_risk_month(None)
+        self.month_leverage_state: str | None = None
         self.fill_day: int | None = None
         self.window_fills: Counter[str] = Counter()
         self.window_exits: dict[str, int] = {}
@@ -1164,6 +1184,57 @@ class SilverBulletReplay(Replay):
         self.month_peak_pnl = Decimal(0)
         self.month_openings = 0
         self.month_target_locked = False
+        self.month_leverage_state = None
+
+    def scheduled_leverage(self) -> Decimal | None:
+        """Month-to-date equity schedule for the cross-margin leverage (1-100x allowed)."""
+        rules = self.silver_rules
+        if (rules.monthly_loss_cut is None and rules.monthly_win_trigger is None) or (
+            self.cross_margin is None
+        ):
+            return None
+        opening = self.month_equity.get(self.risk_month_start)
+        if opening is None or opening <= 0:
+            return None
+        pnl_fraction = (self.cash - opening) / opening
+        if rules.monthly_loss_cut is not None and pnl_fraction <= -rules.monthly_loss_cut:
+            return rules.monthly_cut_leverage
+        if (rules.monthly_win_trigger is not None and rules.monthly_win_leverage is not None
+                and pnl_fraction >= rules.monthly_win_trigger):
+            return rules.monthly_win_leverage
+        return None
+
+    def apply_leverage_schedule(self) -> CrossMarginSizing | None:
+        leverage = self.scheduled_leverage()
+        if leverage is None or leverage == self.cross_margin.leverage:
+            return None
+        state = "cut" if leverage == self.silver_rules.monthly_cut_leverage else "win"
+        if state != self.month_leverage_state:
+            opening = self.month_equity.get(self.risk_month_start)
+            self.record("leverage_scaled", getattr(self, "pending_order_ts", 0) or 0,
+                        None, state, {
+                            "month_start_ms": self.risk_month_start,
+                            "opening_equity_usdt": opening, "cash_usdt": self.cash,
+                            "leverage": leverage,
+                        })
+            self.month_leverage_state = state
+        return replace(self.cross_margin, leverage=leverage)
+
+    def make_order(self, signal: Signal) -> None:
+        self.pending_order_ts = signal.confirmed
+        super().make_order(signal)
+
+    def size_order(self, entry: Decimal, entry_fee: Decimal,
+                   risk_per_contract: Decimal) -> tuple[Decimal, str | None, dict]:
+        margin = self.apply_leverage_schedule()
+        if margin is None:
+            return super().size_order(entry, entry_fee, risk_per_contract)
+        original = self.cross_margin
+        self.cross_margin = margin
+        try:
+            return super().size_order(entry, entry_fee, risk_per_contract)
+        finally:
+            self.cross_margin = original
 
     def mark_month_end(self, boundary: int, close: int) -> None:
         super().mark_month_end(boundary, close)

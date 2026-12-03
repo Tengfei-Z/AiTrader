@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 from .ict import DAY, FIFTEEN, FIVE, LONG, MINUTE, SHORT, Bar, Setup, Signal, fvg_entry
 from .mentorship import Pool, PriceRange, Window, local_ms
-from .replay import Contract, Costs, monthly_segments
+from .replay import Contract, Costs, CrossMarginSizing, monthly_segments
 from .silver_bullet import (
     EXIT_STRUCTURE_MINUTES, LIQUIDITY_DRAW_RULES, MONTHLY_GROWTH_RULES, MONTHLY_PROTECTION_RULES,
     SESSION_FVG_RULES, STRUCTURAL_STOP_10X_RULES, STRUCTURAL_STOP_RULES, SWEEP_DRAW_RULES, EqualDraw, SilverBulletReplay,
@@ -846,6 +846,35 @@ class SilverBulletTests(unittest.TestCase):
                 self.assertIsNone(replay.position)
                 self.assertEqual(replay.trades[0]["exit_reason"], "stop")
                 self.assertGreaterEqual(replay.trades[0]["net_pnl_usdt"], 0)
+
+    def test_monthly_leverage_schedule_de_leverages_after_losses(self):
+        unit = Decimal(1)
+        contract = Contract(unit, unit, unit, Decimal("0.01"))
+        tiers = [{"instFamily": "BTC-USDT", "maxSz": "340000", "maxLever": "100", "imr": "0.01"}]
+        margin = CrossMarginSizing.from_position_tiers(Decimal(10), tiers)
+        rules = replace(SilverBulletRules(), monthly_loss_cut=Decimal("0.10"),
+                        monthly_win_trigger=Decimal("0.20"), monthly_win_leverage=Decimal(20))
+        replay = SilverBulletReplay(contract, Costs(), Decimal(10_000), rules, cross_margin=margin)
+        start = int(datetime(2026, 3, 1, tzinfo=UTC).timestamp()) * 1000
+        replay.begin_risk_month(start)
+        replay.month_equity[start] = Decimal(10_000)
+        setup = Setup(LONG, None, 108_000, 98_000, None, 99_000, 108_000)
+        signal = Signal(setup, start, 99_990, 100_010, 100_000)
+        # Flat: base leverage.
+        self.assertIsNone(replay.scheduled_leverage())
+        # Down 10%: cut to 1x.
+        replay.cash = Decimal(9_000)
+        self.assertEqual(replay.scheduled_leverage(), Decimal(1))
+        sized = replay.size_order(Decimal(100_000), Decimal(0), Decimal(1))
+        self.assertLess(sized[0], margin.max_contracts)
+        self.assertEqual(replay.counts["leverage_scaled.cut"], 1)
+        # Recovered past the win trigger: scale to 20x.
+        replay.cash = Decimal(12_500)
+        self.assertEqual(replay.scheduled_leverage(), Decimal(20))
+        replay.size_order(Decimal(100_000), Decimal(0), Decimal(1))
+        self.assertEqual(replay.counts["leverage_scaled.win"], 1)
+        # No tier change leaks into the configured margin.
+        self.assertEqual(replay.cross_margin.leverage, Decimal(10))
 
     def test_monthly_targets_require_both_thresholds_in_the_same_complete_month(self):
         def month(openings, rate, *, full=True):

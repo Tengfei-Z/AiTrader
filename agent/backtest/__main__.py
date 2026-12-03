@@ -1086,6 +1086,14 @@ def main() -> None:
                         help="Restrict initial liquidity targets to these confirmed pool sources")
     parser.add_argument("--silver-bullet-protect-entry-at-net-r", type=Decimal,
                         help="Move the stop to the fee-adjusted entry once a close reaches this multiple of the initial risk")
+    parser.add_argument("--silver-bullet-monthly-loss-cut", type=Decimal,
+                        help="De-leverage the remaining orders of a UTC month once closed equity falls this fraction below the month's opening equity")
+    parser.add_argument("--silver-bullet-monthly-cut-leverage", type=Decimal,
+                        help="Cross leverage used after the monthly loss cut (default 1)")
+    parser.add_argument("--silver-bullet-monthly-win-trigger", type=Decimal,
+                        help="Re-leverage the remaining orders of a UTC month once closed equity rises this fraction above the month's opening equity")
+    parser.add_argument("--silver-bullet-monthly-win-leverage", type=Decimal,
+                        help="Cross leverage used after the monthly win trigger")
     parser.add_argument("--silver-bullet-fvg-stop-switch-bps", type=int,
                         help="Switch from the hourly stop to the FVG stop at this baseline distance, or always with 0")
     parser.add_argument("--silver-bullet-fvg-stop-min-bps", type=int,
@@ -1291,6 +1299,25 @@ def main() -> None:
         if not args.silver_bullet or not protect_r.is_finite() or protect_r <= 0:
             parser.error("--silver-bullet-protect-entry-at-net-r requires --silver-bullet and a finite positive R")
         silver_rules = replace(silver_rules, protect_entry_at_net_r=protect_r)
+    schedule_args = (
+        args.silver_bullet_monthly_loss_cut, args.silver_bullet_monthly_cut_leverage,
+        args.silver_bullet_monthly_win_trigger, args.silver_bullet_monthly_win_leverage,
+    )
+    if any(value is not None for value in schedule_args):
+        if not args.silver_bullet or args.cross_leverage is None:
+            parser.error("Monthly leverage schedule options require --silver-bullet with cross margin")
+        try:
+            silver_rules = replace(
+                silver_rules,
+                monthly_loss_cut=args.silver_bullet_monthly_loss_cut,
+                monthly_cut_leverage=(args.silver_bullet_monthly_cut_leverage
+                                      if args.silver_bullet_monthly_cut_leverage is not None
+                                      else Decimal(1)),
+                monthly_win_trigger=args.silver_bullet_monthly_win_trigger,
+                monthly_win_leverage=args.silver_bullet_monthly_win_leverage,
+            )
+        except ValueError as exc:
+            parser.error(str(exc))
     if args.silver_bullet_adaptive_first_take:
         try:
             silver_rules = replace(silver_rules, adjust_first_take_for_entry=True)
