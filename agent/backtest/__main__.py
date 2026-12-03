@@ -25,7 +25,7 @@ from .silver_bullet import (
     DEFAULT_SILVER_BULLET_PROFILE, ENTRY_WINDOWS, ENTRY_WINDOW_NAMES, EXIT_STRUCTURE_MINUTES, LIQUIDITY_DRAW_RULES,
     MIN_MONTHLY_FLOOR_RETURN, MIN_MONTHLY_NET_RETURN, MIN_MONTHLY_OPENINGS, MONTHLY_GROWTH_RULES,
     MONTHLY_PROTECTION_RULES,
-    MONTHLY_RETENTION_RULES, SESSION_FVG_RULES,
+    MONTHLY_RETENTION_RULES, KNOWN_DRAW_SOURCES, SESSION_FVG_RULES,
     STRUCTURAL_STOP_10X_LEVERAGE, STRUCTURAL_STOP_10X_PROFILE, STRUCTURAL_STOP_10X_RULES, STRUCTURAL_STOP_RULES,
     SWEEP_DRAW_RULES, SilverBulletReplay, SilverBulletRules, monthly_targets,
 )
@@ -1081,6 +1081,9 @@ def main() -> None:
                         help="Percentage of contracts to close at the first target when scale-out is possible (1–99)")
     parser.add_argument("--silver-bullet-unsplit-second-target", action="store_true",
                         help="Use the second target for the whole position if the requested split cannot be placed")
+    parser.add_argument("--silver-bullet-draw-sources", nargs="+",
+                        choices=sorted(KNOWN_DRAW_SOURCES),
+                        help="Restrict initial liquidity targets to these confirmed pool sources")
     parser.add_argument("--silver-bullet-fvg-stop-switch-bps", type=int,
                         help="Switch from the hourly stop to the FVG stop at this baseline distance, or always with 0")
     parser.add_argument("--silver-bullet-fvg-stop-min-bps", type=int,
@@ -1278,6 +1281,10 @@ def main() -> None:
         if not args.silver_bullet or silver_rules.liquidity_draw or not minimum.is_finite() or minimum <= 0:
             parser.error("--silver-bullet-min-net-r requires a legacy Silver Bullet profile and a finite positive R")
         silver_rules = replace(silver_rules, minimum_entry_net_r=minimum)
+    if args.silver_bullet_draw_sources is not None:
+        if not args.silver_bullet:
+            parser.error("--silver-bullet-draw-sources requires --silver-bullet")
+        silver_rules = replace(silver_rules, draw_sources=tuple(args.silver_bullet_draw_sources))
     if args.silver_bullet_adaptive_first_take:
         try:
             silver_rules = replace(silver_rules, adjust_first_take_for_entry=True)

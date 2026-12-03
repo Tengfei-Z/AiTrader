@@ -24,6 +24,31 @@ class SilverBulletTests(unittest.TestCase):
         self.strategy.begin_day(self.day)
         self.strategy.openings[1].price = 100_000
 
+    def test_draw_sources_skip_unlisted_liquidity(self):
+        rules = replace(SilverBulletRules(), draw_sources=("prior_day", "prior_week", "asia"))
+        strategy = SilverBulletStrategy(rules)
+        strategy.begin_day(self.day)
+        strategy.openings[1].price = 100_000
+        pivot = self.start - DAY
+        expiry = self.start + 60 * MINUTE
+        strategy.pools.append(Pool(LONG, 99_600, pivot, pivot + 15 * MINUTE, expiry, "swing_15m"))
+        strategy.pools.append(Pool(LONG, 99_000, pivot, pivot + 15 * MINUTE, expiry, "prior_day"))
+        now = self.start + FIVE
+        opening = strategy.openings[1]
+        got = strategy.select_draw(SHORT, 100_050, 100_200, 100_050, 100_060, pivot + 15 * MINUTE, now, opening)
+        self.assertEqual(got.price, 99_000)
+
+        only_swing = replace(rules, draw_sources=("swing_15m",))
+        strategy_swing = SilverBulletStrategy(only_swing)
+        strategy_swing.begin_day(self.day)
+        strategy_swing.openings[1].price = 100_000
+        strategy_swing.pools.extend(strategy.pools)
+        self.assertIsNone(
+            strategy_swing.select_draw(SHORT, 100_050, 100_200, 100_050, 100_060, pivot + 15 * MINUTE, now, opening)
+        )
+
+        with self.assertRaises(ValueError):
+            replace(SilverBulletRules(), draw_sources=("moon",))
     def signal(self, liquidity, *, history_open=100_000, prior_window_exits=None, draw_expiry_minutes=60):
         strategy = self.strategy
         pivot = self.start - DAY

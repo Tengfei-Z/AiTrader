@@ -28,6 +28,7 @@ DEFAULT_EXIT_STRUCTURE_MINUTES = 3
 EXIT_STRUCTURE_MINUTES = (1, 3, 5, 15)
 EQUAL_DRAW_TOLERANCE_BPS = 3
 EXTERNAL_DRAW_SOURCES = frozenset({"prior_day", "prior_week", "asia", "london", "new_york_am"})
+KNOWN_DRAW_SOURCES = EXTERNAL_DRAW_SOURCES | {"swing_15m", "relative_equal"}
 MIN_MONTHLY_OPENINGS = 30
 # 平均每月收益目标；也作为当月开仓达标且空仓后的锁定触发线。
 MIN_MONTHLY_NET_RETURN = Decimal("0.30")
@@ -128,6 +129,8 @@ class SilverBulletRules:
     smt_mode: Literal["required", "veto"] | None = None
     midpoint_entry: bool = False
     minimum_entry_net_r: Decimal | None = None
+    # 限定止盈流动性来源；None 表示不过滤。外部日线级流动性对应官方 ICT 的 draw on liquidity。
+    draw_sources: tuple[str, ...] | None = None
     liquidity_ladder: bool = False
     final_draw_extension_bps: int | None = None
     minimum_gap_bps: int = 0
@@ -278,6 +281,12 @@ class SilverBulletRules:
             raise ValueError("Equal targets require a liquidity draw profile with general target selection")
         if self.smt_mode not in (None, "required", "veto") or (self.smt_mode and not self.liquidity_draw):
             raise ValueError("SMT requires a liquidity draw profile and a valid mode")
+        if self.draw_sources is not None and (
+            not self.draw_sources
+            or len(set(self.draw_sources)) != len(self.draw_sources)
+            or any(source not in KNOWN_DRAW_SOURCES for source in self.draw_sources)
+        ):
+            raise ValueError("Draw sources must be known, distinct and nonempty")
 
     @property
     def flat_at_ny_close(self) -> bool:
@@ -630,6 +639,7 @@ class SilverBulletStrategy:
             pool for pool in self.pools
             if pool.side == -side and pool.confirmed <= cutoff and now < pool.expires
             and (draw_mode == "any" or pool.source in EXTERNAL_DRAW_SOURCES)
+            and (self.rules.draw_sources is None or pool.source in self.rules.draw_sources)
             and (draw_mode != "window-external" or pool is opening.draw)
             and (equal_draw != "only" or isinstance(pool, EqualDraw))
             and (displacement_open is None or not isinstance(pool, EqualDraw)
