@@ -28,11 +28,11 @@ DEFAULT_EXIT_STRUCTURE_MINUTES = 3
 EXIT_STRUCTURE_MINUTES = (1, 3, 5, 15)
 EQUAL_DRAW_TOLERANCE_BPS = 3
 EXTERNAL_DRAW_SOURCES = frozenset({"prior_day", "prior_week", "asia", "london", "new_york_am"})
-MIN_MONTHLY_OPENINGS = 15
+MIN_MONTHLY_OPENINGS = 30
 # 平均每月收益目标；也作为当月开仓达标且空仓后的锁定触发线。
-MIN_MONTHLY_NET_RETURN = Decimal("0.30")
+MIN_MONTHLY_NET_RETURN = Decimal("0.50")
 # 每月收益下限：任何完整月都不得低于该值。
-MIN_MONTHLY_FLOOR_RETURN = Decimal("0.10")
+MIN_MONTHLY_FLOOR_RETURN = Decimal("0.20")
 
 
 def monthly_targets(rows: list[dict]) -> dict:

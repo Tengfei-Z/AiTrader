@@ -281,7 +281,8 @@ DAILY_DISPLACEMENT_NOTE = (
     "扫荡后须收回流动性价位，并由新收盘突破确认 MSS。该突破 K 线须为同向 FVG 的中间一根，"
     "FVG 须落在截至突破 K 线收盘的位移区间内，第三根只确认缺口及突破是否守住。"
 )
-MONTHLY_RETURN_COLUMNS = ("完整月有结果 | ≥15 笔 | ≥30% | ≥10% 下限 | 双达标 "
+MONTHLY_RETURN_COLUMNS = (f"完整月有结果 | ≥{MIN_MONTHLY_OPENINGS} 笔 | ≥{MIN_MONTHLY_NET_RETURN:.0%} "
+                          f"| ≥{MIN_MONTHLY_FLOOR_RETURN:.0%} 下限 | 双达标 "
                           "| 月收益中位数 | 最好月 | 最差月")
 
 
