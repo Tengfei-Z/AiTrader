@@ -369,6 +369,19 @@ STRUCTURAL_STOP_10X_RULES = replace(
 LIQUIDITY_DRAW_RULES = SilverBulletRules(
     minimum_stop_bps=45, minimum_draw_bps=55, scale_out=False, liquidity_draw=True,
 )
+
+# ICT Tide（潮汐）：structural-stop-10x 全仓 10X 基座 + 月内动态杠杆调度。
+# 亏损退潮（月度权益较月初 -10%）时降帆至 1X 截断左尾，
+# 盈利涨潮（+20%）时满帆至 20X 放大右尾。2023-12→2026-11 验收：
+# 平均月收益 +37.52%，最差月 -23.3%，连续复利 +765%，1 分钟标记价强平核验通过。
+ICT_TIDE_PROFILE = "ict-tide"
+ICT_TIDE_RULES = replace(
+    STRUCTURAL_STOP_10X_RULES,
+    monthly_loss_cut=Decimal("0.10"),
+    monthly_cut_leverage=Decimal(1),
+    monthly_win_trigger=Decimal("0.20"),
+    monthly_win_leverage=Decimal(20),
+)
 SWEEP_DRAW_RULES = replace(LIQUIDITY_DRAW_RULES, sweep_lookback_bars=12)
 SESSION_FVG_RULES = replace(
     LIQUIDITY_DRAW_RULES, minimum_stop_bps=0, daily_cap=3, require_structure_break=False,

@@ -47,4 +47,5 @@ class ICTPreviewRequest(BaseModel):
     candles: list[ConfirmedMinute] = Field(min_length=1, max_length=60 * 24 * 60)
     funding: list[Funding] | None = Field(default=None, max_length=60 * 24)
     # 全仓杠杆倍数；缺省 5X 与当前月度验收目标一致。
-    cross_leverage: PositiveDecimal = Decimal(5)
+    # ICT Tide 基础杠杆 10X；月内动态调度 1X（亏损）/20X（盈利）。
+    cross_leverage: PositiveDecimal = Decimal(10)

@@ -27,6 +27,7 @@ from .silver_bullet import (
     MONTHLY_PROTECTION_RULES,
     MONTHLY_RETENTION_RULES, KNOWN_DRAW_SOURCES, SESSION_FVG_RULES,
     STRUCTURAL_STOP_10X_LEVERAGE, STRUCTURAL_STOP_10X_PROFILE, STRUCTURAL_STOP_10X_RULES, STRUCTURAL_STOP_RULES,
+    ICT_TIDE_PROFILE, ICT_TIDE_RULES,
     SWEEP_DRAW_RULES, SilverBulletReplay, SilverBulletRules, monthly_targets,
 )
 
@@ -70,6 +71,7 @@ SILVER_BULLET_PROFILES = {
     "session-mss-smt-veto-3m": replace(SESSION_FVG_RULES, signal_minutes=3, local_mss=True, smt_mode="veto"),
     "structural-stop": STRUCTURAL_STOP_RULES,
     STRUCTURAL_STOP_10X_PROFILE: STRUCTURAL_STOP_10X_RULES,
+    ICT_TIDE_PROFILE: ICT_TIDE_RULES,
     "retention": MONTHLY_RETENTION_RULES,
     "growth": MONTHLY_GROWTH_RULES,
     "monthly": MONTHLY_PROTECTION_RULES,
@@ -1113,15 +1115,15 @@ def main() -> None:
                         help="Require at least this estimated net reward-to-risk ratio for a Mentorship order")
     args = parser.parse_args()
     silver_rules = SILVER_BULLET_PROFILES[args.silver_bullet_profile]
-    if args.silver_bullet_profile == STRUCTURAL_STOP_10X_PROFILE:
+    if args.silver_bullet_profile in (STRUCTURAL_STOP_10X_PROFILE, ICT_TIDE_PROFILE):
         if not args.silver_bullet or args.position_tiers is None:
-            parser.error(f"{STRUCTURAL_STOP_10X_PROFILE} requires --silver-bullet and --position-tiers")
+            parser.error(f"{args.silver_bullet_profile} requires --silver-bullet and --position-tiers")
         leverage = args.cross_leverage
         if args.cross_risk_fraction is not None or (
             leverage is not None and (not leverage.is_finite() or leverage < 1)
         ):
             parser.error(
-                f"{STRUCTURAL_STOP_10X_PROFILE} uses full available equity at a fixed cross leverage"
+                f"{args.silver_bullet_profile} uses full available equity at a fixed cross leverage"
                 f" (default {STRUCTURAL_STOP_10X_LEVERAGE}x, override with --cross-leverage)"
             )
         if leverage is None:

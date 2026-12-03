@@ -7,7 +7,7 @@ from ...backtest.ict import LONG, MINUTE, Bar
 from ...backtest.mentorship import NEW_YORK, local_ms
 from ...backtest.replay import Contract, Costs, CrossMarginSizing
 from ...backtest.silver_bullet import (
-    STRUCTURAL_STOP_10X_PROFILE, STRUCTURAL_STOP_10X_RULES,
+    ICT_TIDE_PROFILE, ICT_TIDE_RULES,
     SilverBulletReplay, monthly_targets,
 )
 from ..schemas.analysis import ICTPreviewRequest
@@ -44,7 +44,7 @@ def preview(request: ICTPreviewRequest) -> dict:
         funding[ts] = rate, mark
 
     costs = Costs()
-    replay = SilverBulletReplay(contract, costs, request.equity_usdt, STRUCTURAL_STOP_10X_RULES, cross_margin=margin)
+    replay = SilverBulletReplay(contract, costs, request.equity_usdt, ICT_TIDE_RULES, cross_margin=margin)
     stats = replay.run(bars, funding, warmup, start, end, finalize=False)
     position = replay.position
     order = position.order if position is not None else replay.order
@@ -52,7 +52,7 @@ def preview(request: ICTPreviewRequest) -> dict:
     if order is not None:
         signal = order.signal
         assert signal.model_details is not None
-        ttl = STRUCTURAL_STOP_10X_RULES.order_ttl_minutes
+        ttl = ICT_TIDE_RULES.order_ttl_minutes
         assert ttl is not None
         order_deadline = min(signal.model_details["entry_deadline_ms"],
                              signal.confirmed + ttl * MINUTE)
@@ -80,7 +80,7 @@ def preview(request: ICTPreviewRequest) -> dict:
         }
     return {
         "mode": "paper_replay",
-        "profile": STRUCTURAL_STOP_10X_PROFILE,
+        "profile": ICT_TIDE_PROFILE,
         "symbol": instrument.instId,
         "leverage": margin.leverage,
         "max_contracts": margin.max_contracts,
