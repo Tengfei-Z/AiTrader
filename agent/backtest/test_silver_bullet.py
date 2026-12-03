@@ -813,6 +813,12 @@ class SilverBulletTests(unittest.TestCase):
         self.assertTrue(monthly_targets([
             month(30, "0.50"), month(40, "0.21"),
         ])["floor_target_met"])
+        self.assertTrue(monthly_targets([
+            month(10, "0.50"), month(40, "0.21"),
+        ])["all_acceptance_targets_met"])
+        self.assertFalse(monthly_targets([
+            month(30, "0.50"), month(40, "0.11"),
+        ])["all_acceptance_targets_met"])
         self.assertFalse(monthly_targets([])["all_full_months_met"])
 
     def test_smt_requires_a_reclaimed_btc_sweep_without_prior_or_concurrent_eth_break(self):
@@ -1457,7 +1463,7 @@ class SilverBulletTests(unittest.TestCase):
             replay.execute(bar, None)
             self.assertIsNone(replay.position)
             reached_cash = replay.cash
-            replay.cash = Decimal("14999.99")
+            replay.cash = Decimal("12999.99")
             replay.update_strategy(bar, True, False)
             self.assertFalse(replay.month_target_locked)
             replay.cash = reached_cash

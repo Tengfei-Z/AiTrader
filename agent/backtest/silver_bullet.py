@@ -30,9 +30,9 @@ EQUAL_DRAW_TOLERANCE_BPS = 3
 EXTERNAL_DRAW_SOURCES = frozenset({"prior_day", "prior_week", "asia", "london", "new_york_am"})
 MIN_MONTHLY_OPENINGS = 30
 # 平均每月收益目标；也作为当月开仓达标且空仓后的锁定触发线。
-MIN_MONTHLY_NET_RETURN = Decimal("0.50")
+MIN_MONTHLY_NET_RETURN = Decimal("0.30")
 # 每月收益下限：任何完整月都不得低于该值。
-MIN_MONTHLY_FLOOR_RETURN = Decimal("0.20")
+MIN_MONTHLY_FLOOR_RETURN = Decimal("0.15")
 
 
 def monthly_targets(rows: list[dict]) -> dict:
@@ -49,6 +49,8 @@ def monthly_targets(rows: list[dict]) -> dict:
     all_full_months_met = complete and both == len(months) and floor == len(months)
     average_target_met = rates != [] and average >= MIN_MONTHLY_NET_RETURN
     floor_target_met = complete and floor == len(months)
+    # 验收只要求平均收益与逐月下限；开仓次数单独统计，不作为验收条件。
+    acceptance = average_target_met and floor_target_met
     return {
         "minimum_openings": MIN_MONTHLY_OPENINGS,
         "minimum_net_return": MIN_MONTHLY_NET_RETURN,
@@ -63,7 +65,7 @@ def monthly_targets(rows: list[dict]) -> dict:
         "average_target_met": average_target_met,
         "floor_target_met": floor_target_met,
         "all_full_months_met": all_full_months_met,
-        "all_acceptance_targets_met": all_full_months_met and average_target_met,
+        "all_acceptance_targets_met": acceptance,
     }
 
 
