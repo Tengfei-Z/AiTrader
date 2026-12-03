@@ -46,3 +46,5 @@ class ICTPreviewRequest(BaseModel):
     cross_tiers: list[ICTCrossTier] = Field(min_length=1, max_length=200)
     candles: list[ConfirmedMinute] = Field(min_length=1, max_length=60 * 24 * 60)
     funding: list[Funding] | None = Field(default=None, max_length=60 * 24)
+    # 全仓杠杆倍数；缺省 5X 与当前月度验收目标一致。
+    cross_leverage: PositiveDecimal = Decimal(5)

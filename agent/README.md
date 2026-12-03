@@ -340,7 +340,7 @@ python -m agent.backtest.smt --start 2023-11-14 --end 2026-12-01 --out log/ict-s
 
 ## ICT 策略预览接口
 
-`POST /analysis/ict-preview` 用确认后的分钟线运行 BTC-USDT-SWAP 纸面回放。它与命令行的 `--silver-bullet --silver-bullet-profile structural-stop-10x --position-tiers <路径>` 共用策略配置。仓位采用全仓 10×，入场使用 3 分钟 FVG，动态止盈止损使用 15 分钟确认结构。若某 UTC 月已开仓至少 30 次，且空仓时月净收益达到 30%，当月停止新挂单。接口的成本假设为挂单 2 bps、吃单 5 bps、止损及市价退出滑点 2 bps。它使用请求里的行情和历史资金费，所有执行均在本地模拟。
+`POST /analysis/ict-preview` 用确认后的分钟线运行 BTC-USDT-SWAP 纸面回放。它与命令行的 `--silver-bullet --silver-bullet-profile structural-stop-10x --position-tiers <路径>` 共用策略配置。仓位默认全仓 5×，请求体 `cross_leverage` 可覆盖（命令行用 `--cross-leverage`），入场使用 3 分钟 FVG，动态止盈止损使用 15 分钟确认结构。若某 UTC 月已开仓至少 30 次，且空仓时月净收益达到 30%，当月停止新挂单。接口的成本假设为挂单 2 bps、吃单 5 bps、止损及市价退出滑点 2 bps。它使用请求里的行情和历史资金费，所有执行均在本地模拟。
 
 请求体包含以下字段。
 

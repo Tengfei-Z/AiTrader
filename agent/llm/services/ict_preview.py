@@ -7,7 +7,7 @@ from ...backtest.ict import LONG, MINUTE, Bar
 from ...backtest.mentorship import NEW_YORK, local_ms
 from ...backtest.replay import Contract, Costs, CrossMarginSizing
 from ...backtest.silver_bullet import (
-    STRUCTURAL_STOP_10X_LEVERAGE, STRUCTURAL_STOP_10X_PROFILE, STRUCTURAL_STOP_10X_RULES,
+    STRUCTURAL_STOP_10X_PROFILE, STRUCTURAL_STOP_10X_RULES,
     SilverBulletReplay, monthly_targets,
 )
 from ..schemas.analysis import ICTPreviewRequest
@@ -19,7 +19,7 @@ def preview(request: ICTPreviewRequest) -> dict:
     if contract.minimum % contract.lot:
         raise ValueError("The minimum order size must align with the contract step")
     margin = CrossMarginSizing.from_position_tiers(
-        STRUCTURAL_STOP_10X_LEVERAGE, [tier.model_dump() for tier in request.cross_tiers],
+        request.cross_leverage, [tier.model_dump() for tier in request.cross_tiers],
     )
     start = request.start_ms
     warmup = request.candles[0][0]

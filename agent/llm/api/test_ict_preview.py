@@ -41,7 +41,7 @@ class ICTPreviewTests(TestCase):
         data = response.json()
         self.assertEqual(data["mode"], "paper_replay")
         self.assertEqual(data["profile"], "structural-stop-10x")
-        self.assertEqual(data["leverage"], "10")
+        self.assertEqual(data["leverage"], "5")
         self.assertEqual(data["as_of_ms"], self.payload["start_ms"] + 3 * MINUTE)
         self.assertEqual(data["marked_equity_usdt"], "18")
         self.assertEqual(data["fills"], 0)
@@ -49,7 +49,8 @@ class ICTPreviewTests(TestCase):
         self.assertFalse(data["funding_input_supplied"])
         self.assertFalse(data["monthly_target_locked"])
         self.assertEqual(data["monthly_targets"]["minimum_openings"], 30)
-        self.assertEqual(data["monthly_targets"]["minimum_net_return"], "0.50")
+        self.assertEqual(data["monthly_targets"]["minimum_net_return"], "0.30")
+        self.assertEqual(data["monthly_targets"]["floor_net_return"], "0.15")
         self.assertEqual(data["monthly_targets"]["full_months"], 0)
         self.assertEqual(data["monthly_equity"][0]["net_return"], "0")
 
@@ -99,7 +100,19 @@ class ICTPreviewTests(TestCase):
         self.assertIn("continuous", response.json()["detail"])
 
     def test_tier_must_support_full_leverage(self) -> None:
-        self.payload["cross_tiers"][0]["maxLever"] = "8"
+        self.payload["cross_tiers"][0]["maxLever"] = "4"
+        response = self.client.post("/analysis/ict-preview", json=self.payload)
+        self.assertEqual(response.status_code, 422)
+        self.assertIn("No position tier", response.json()["detail"])
+
+    def test_request_can_override_cross_leverage(self) -> None:
+        self.payload["cross_leverage"] = "10"
+        response = self.client.post("/analysis/ict-preview", json=self.payload)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["leverage"], "10")
+
+    def test_leverage_above_tiers_is_rejected(self) -> None:
+        self.payload["cross_leverage"] = "20"
         response = self.client.post("/analysis/ict-preview", json=self.payload)
         self.assertEqual(response.status_code, 422)
         self.assertIn("No position tier", response.json()["detail"])
