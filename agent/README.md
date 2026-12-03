@@ -65,6 +65,294 @@ agent/
 - `scripts/`: 启动与健康检查辅助脚本。  
 - `tests/`: 核心功能回归测试，覆盖策略分析流程与工具调用。
 
+## ICT 历史回测
+
+从仓库根目录使用已安装 Agent 依赖的 Python 3.11+ 环境和 `psql` 运行。
+策略使用 BTC-USDT-SWAP 的 4 小时摆动结构、5 分钟扫荡及 FVG，并在 1 分钟线上模拟成交。
+导出器只读系统维护的 `aitrader.klines`，补齐 14 天预热及窗口内缺失的分钟线，
+并向 OKX 读取资金费和合约规格。所有日期参数均按 UTC，`--end` 为不含当天的结束日。
+
+```bash
+python -m agent.backtest.postgres --database aitrader \
+  --start 2023-11-28 --end 2026-11-27 \
+  --data log/ict-backtest-3y-2026-11-27/data
+
+python -m agent.backtest \
+  --data log/ict-backtest-3y-2026-11-27/data --split 2026-01-02 \
+  --out log/ict-backtest-3y-2026-11-27/results
+
+python -m unittest discover -s agent/backtest -t .
+```
+
+快照完成后可直接重复执行第二条命令。`report.md` 汇总全区间、前段、样本外和成本对照结果，
+`summary.json` 保留统计与成本参数。
+逐笔信号、过滤、成交与平仓记录保存在对应的 JSONL 文件中。
+
+使用同一行情快照运行流动性 2×2 对照，比较前日高低与 15 分钟摆动位作为扫荡和挂单目标时的效果。
+
+```bash
+python -m agent.backtest --liquidity-matrix \
+  --data log/ict-backtest-3y-2026-11-27/data --split 2026-01-02 \
+  --out log/ict-backtest-sizing-2026-11-30/matrix
+```
+
+2022 Mentorship 课程对照使用纽约本地时间 08:30–11:00 的工作日入场窗口和 2 分钟信号。
+扫荡位来自前日、前周、已结束时段的高低点、相对等高低及已确认的 15 分钟摆动。
+默认 `daily-draw` 使用已收盘纽约日线判断方向，选同方向尚未触及的前日或前周流动性作为止盈目标。
+在扫荡至位移的价格区间里寻找入场 FVG，止损保护该区间的极值。最晚于纽约 16:00 平仓。
+目标被触及或出现反向扫荡回收时，在 2 分钟确认线上撤销失效挂单。目标到期时，先撤单再处理该分钟可能的成交。
+用 `--mentorship-profile daily-partial` 比较分批止盈。若日线目标前有未触及且至少 1R 的流动性，
+最近的合格价位作为首目标，可拆分时先减约半仓，仍持有的仓位保留原止损和日线目标。1R 使用价差和止损距离计算。
+用 `--mentorship-profile daily-midpoint` 比较 FVG 中点限价。价格不落在报价步进上时，多单向下、空单向上取整。
+用 `--mentorship-profile daily-swing` 测试 15 分钟摆动扫荡过滤。只有扫荡发生前已确认的 15 分钟摆动位
+才可触发入场形态。沿用 `daily-draw` 的方向、FVG 近缘挂单和日线流动性目标。
+15 分钟摆动若在 2 分钟信号线中途确认，仅用确认后的一分钟检查触及，最早可在下一根信号线上触发扫荡。
+用 `--mentorship-profile daily-displacement` 测试严格位移规则。MSS 须来自扫荡后的新收盘突破，
+该突破 K 线须是同向 FVG 的中间一根，FVG 确认收盘还须守住突破结构。该规则以第 6 集的 MSS 和 FVG
+示例为依据，2 分钟周期及日线目标沿用 BTC 回放设定。[ICT 2022 Mentorship 第 6 集](https://www.youtube.com/watch?v=Bkt8B3kLATQ)
+用 `--mentorship-min-net-r 2` 测试挂单过滤。目标的估算净收益须达到计划净风险的两倍，
+估算计入手续费、止损滑点和资金费预算。分批止盈时使用首目标计算门槛。
+用 `--mentorship-protect-r 1` 比较移动保护止损。1 分钟收盘达到原始止损距离的 1 倍后，从下一分钟起上移多单止损或下移空单止损。
+保护价格预估双边手续费和止损滑点。资金费和跳空后实际成交价仍按回放记账。
+加上 `--mentorship-profile structure` 可复跑上一版的日周中点方向、FVG 止损和分批止盈规则。
+仓位受风险预算和含入场手续费的现金上限约束。现金成为约束时按合约步进缩量。
+报告包含全区间、前段、后段及费用压力统计，并按完整 UTC 月统计开仓至少 30 次、净收益至少 50% 和同时达标的月份。
+逐月权益及收益率保存在 `summary.json` 的 `monthly_equity` 中。
+
+```bash
+python -m agent.backtest --mentorship-2022 \
+  --data log/ict-backtest-research-2026-12-01/exact-three-year-input \
+  --split 2026-01-02 \
+  --out log/ict-backtest-research-2026-12-01/exact-three-year
+```
+
+ICT Silver Bullet 以纽约时间 03:00–04:00、10:00–11:00 和 14:00–15:00 为入场窗口。
+默认 `liquidity-draw` 用窗口内 5 分钟 FVG 的位移确认结构突破，以尚未触及的流动性作为目标。
+`structural-stop` 用最近已结束的 60 分钟定方向，以 5 分钟位移和 FVG 入场，并要求目标方向
+有至少 95 个基点的流动性空间。基准止损使用 60 分钟结构极值与 110 个基点的最低距离。
+若基准止损距离达到 180 个基点，则用 FVG 前两根 K 线的保护极值，额外留一跳和 10 个基点，
+且止损距入场至少 90 个基点。止盈目标沿用基准距离，仓位按实际止损距离计算。
+用 `--silver-bullet-fvg-stop-switch-bps` 可修改从 60 分钟基准止损切换到 FVG 结构止损的距离。
+设为 `0` 时每笔均采用 FVG 结构止损。用 `--silver-bullet-fvg-stop-min-bps` 可调整该止损距入场的下限。
+`--silver-bullet-fvg-stop-hour-range PCT CAP_BPS` 可将位移前 60 分钟已收盘 K 线的高低差乘以指定比例，
+用固定下限和所设上限夹住结果，再作为浮动下限。较远的结构止损仍使用其结构距离。
+配置扫荡回看后，可用 `--silver-bullet-fvg-stop-include-sweep` 把已确认扫荡至位移的极值纳入初始止损。
+采用 FVG 原始极值与扫荡段极值中较外侧的价位。无有效扫荡时使用 FVG 原始极值。
+当月平仓权益较月初盈利达到 0.05% 后，以当月盈利峰值的 70% 为利润保留线。
+后续单笔风险预算最多使用平仓权益超出保留线部分的 20%。
+每个 UTC 日增加一次开仓额度，按成交扣减，每日最多开仓两次，每个窗口最多成交一次。
+用 `--silver-bullet-disable-calendar-quota` 可仅使用每日和每窗口的成交限制。
+用 `--silver-bullet-lock-monthly-targets` 可在当月开仓至少 30 次、完全平仓后净收益达到 50% 时，
+暂停新挂单至下一 UTC 月。持仓期间仍按配置的结构规则管理止盈止损。
+`--silver-bullet-daily-cap 3` 将 UTC 日内开仓上限设为三笔。每个窗口仍受单独限制，同时最多持有一笔仓位。
+用 `--silver-bullet-entry-windows` 可在 `london`、`new_york_am`、`new_york_pm` 中选择启用的纽约时间入场窗口。
+用 `--silver-bullet-ny-pm-morning-range opposed` 可仅在下午 FVG 与当天 08:30–11:00 的区间扩张反向时开仓。
+设为 `reclaimed` 时，价格须在位移前穿越该区间的对侧边界，且 FVG 确认收盘已回到边界的交易方向一侧。
+两种设置只过滤纽约下午的入场，并要求当天的上午区间完整。
+`--silver-bullet-weekdays-only` 仅在纽约周一至周五启用入场。期间照常更新流动性和管理持仓。
+`--silver-bullet-max-entries-per-window 2` 允许常规 FVG 策略在同一窗口成交两次，仍受单日上限约束。
+第二次入场要求上一笔完全平仓，且新 FVG 的三根 K 线均在平仓后开始。
+用 `--silver-bullet-expansion-bias daily` 可用上一根完整纽约日线定方向，
+收涨且收在日内区间上半部才看多，收跌且收在下半部才看空。
+`--silver-bullet-expansion-bias hour-and-daily` 同时要求最近 60 分钟与日线方向一致。
+在 `daily` 模式下，可用 `--silver-bullet-neutral-day-draw external` 实验性补充前一根完整日线没有明确扩张的交易日。
+入场窗口开盘时，按方向和距离锁定最近的合格外部流动性价位。窗口内须出现指向该价位的位移与 FVG，确认时该价位仍须可用。
+`external-sweep` 还要求位移前穿越对侧已确认的流动性，并在规定时限内收回。两种模式均沿用配置中的结构止盈止损规则。
+`--silver-bullet-neutral-day-min-gap-bps 2` 可要求这类入场的 FVG 宽度至少为计划限价的 2 bps。
+日线方向模式可用 `--silver-bullet-signal-minutes` 对照 1、3 或 5 分钟位移和 FVG。
+日线方向模式也支持 `--silver-bullet-min-impulse-body-pct`，用位移开始前一小时的实体中位数作为门槛。
+`--silver-bullet-ny-am-max-impulse-body-pct` 可按同一个中位数限制纽约上午位移实体的上限。
+可与各窗口共用的实体下限一起使用，恰好等于上限时仍允许确认信号。
+小时方向继续用信号确认时最近 60 分钟的开收盘价。
+用 `--silver-bullet-sweep-lookback-bars` 可要求位移前先扫荡已确认的反向流动性。
+`--silver-bullet-sweep-reclaim-bars` 设定最晚收回的信号周期 K 线数，计入刺穿当根。
+日线方向模式中，`--silver-bullet-sweep-entry sweep-near` 按扫荡是否确认选择挂单价格。
+有有效扫荡用 FVG 近缘，无有效扫荡用中点。`sweep-midpoint` 对调这两个价位。
+`sweep-ote` 在有效扫荡至 FVG 确认的已收盘区间内，将 OTE 的 62%–79% 回撤带与 FVG 取交集，
+优先挂 70.5% 向更深回撤侧取整并限制在交集内的价位。无重合用中点，无有效扫荡用近缘。
+OTE 与 Silver Bullet 的结合方式是 BTC 回测设定。
+须同时指定扫荡回看长度。信号事件记录实际使用的 FVG 挂单方式。
+信号事件记录方向参考的日线收盘时间和开高低收。
+用 `--silver-bullet-fvg-entry midpoint` 可在 FVG 中点挂单，多单半跳向下取整，空单向上取整。
+用 `--silver-bullet-order-ttl-minutes` 可从信号确认起限制未成交挂单的有效分钟数。
+若入场窗口或所选流动性目标更早到期，按较早的期限撤单。到期分钟的开盘先撤单。
+采用流动性位分批止盈时，首个止盈位也约束入场挂单的期限。已成交的仓位继续按结构规则管理。
+`--silver-bullet-min-net-r 1` 要求计划净收益至少等于初始计划净风险。
+可分批的仓位按实际合约张数加权两个目标的净收益，达到最小张数却无法拆分的仓位按首个目标全仓平仓估算。
+该门槛计入计划手续费、止损滑点与资金费预算，可与结构动态止盈止损一起使用。
+`--silver-bullet-adaptive-first-take` 可按合约步进减少首批止盈张数，使分批方案满足净收益风险比门槛和最小下单量。
+保留满足门槛的最大首批张数。两批都须达到最小下单量，入场仓位、初始止盈价与动态退出规则按原设定执行。
+用 `--silver-bullet-liquidity-ladder` 可按两个已知流动性位分批止盈。
+两个价位均须在位移前确认且到 FVG 确认时仍未触及。首个目标取最近合格位，
+余仓取达到基准止损距离乘目标 R 倍数的最近合格位。首个目标已经达到该距离或缺少合格的第二个目标时，
+仓位在首个目标全仓退出。挂单随任一选定流动性位到期或纽约入场窗口结束而撤销。
+`--silver-bullet-final-draw-extension-bps BPS` 可在固定距离目标外侧查找合格流动性，范围以入场价的基点计。
+该流动性须在位移开始前已确认，到 FVG 完成时仍未触及，找到时作为全仓或余仓的最终止盈。
+找不到时沿用原先的固定距离目标。此选项适用于使用固定距离目标的 Silver Bullet 策略。
+`--silver-bullet-first-take-pct PCT` 可指定两个止盈目标中首批平仓比例，范围为 1–99，默认 50。
+首批张数按合约步进向下取整，两批都须达到最小下单量，无法拆分时在首目标全仓退出。
+用 `--silver-bullet-unsplit-second-target` 可对照无法拆分时以第二目标作为整笔仓位的初始止盈。
+开仓挂单仍由首个目标触发失效。成交后照常管理动态止盈止损。
+报告用连续回放的月初、月末权益统计 UTC 月度净收益，并输出基线费率和费用压力结果。
+`--silver-bullet-profile retention` 全程使用基准止损与 70% 的利润保留比例。
+`--silver-bullet-profile growth` 使用基准止损和 50% 的利润保留比例。
+`--silver-bullet-profile monthly` 使用日线方向及该版的月度利润保护规则。
+`--silver-bullet-profile baseline` 对应最早的 Silver Bullet 回测规则。
+
+```bash
+python -m agent.backtest --silver-bullet \
+  --data log/ict-silver-bullet-monthly-2026-12-01/calendar-input \
+  --split 2026-01-02 \
+  --out log/ict-silver-bullet-structural-stop-2026-12-01/structural-stop
+```
+
+用全仓回测时，将 OKX BTC-USDT 永续合约的全仓档位响应保存为 JSON，
+并显式传入杠杆及该快照。每笔按当前全部可用权益计算合约张数，预留开仓和退出手续费。
+仓位按合约步进向下取整，超过杠杆档位上限时拒单。
+全仓下单量不足时，拒单事件记录可用权益、可下合约张数、最小合约张数及当前报价下所需的最低权益。
+`summary.json` 的 `monthly_targets` 记录完整 UTC 月的两项达标次数及同时达标次数。
+全仓回放的 `all_full_months_verified` 需要逐月双达标并通过标记价保证金核验。
+开仓按实际成交计数，净收益按连续回放的月末权益计算，计入手续费、滑点和资金费。
+`--cross-risk-fraction` 会在全仓金额之外限制仓位，复跑全仓 10X 验收时省略该参数。
+从月初起算的 Silver Bullet 全仓回测另输出 `monthly_capacity`。
+该表以当前档位、每月至少一笔新仓和连续复利为条件，比较逐月目标所需权益与乐观容量上界。
+价格收益上界使用每个可能入场分钟到最迟退出之间的顺向价差，并记录使约束最紧的月份及对应起始权益上界。
+当策略每月从空仓开始时，同表还按当月最高价、仓位档位和手续费预留计算首笔全仓挂单的权益上限。
+若达标所需的月初权益已达到该上限，该月的首笔全仓挂单必然超出档位。
+全仓回测加 `--fixed-equity-months` 可另做独立本金诊断。每个完整 UTC 月从同一笔 `--initial-equity` 起算，
+此前所有行情只用于预热，使用基线费用。结果在 `summary.json` 的 `fixed_equity_months`，主验收仍按连续复利。
+同时指定 `--fixed-equity-months-higher-fees`，以 4／8 bps 挂单／吃单费另做逐月独立回放。
+结果在 `fixed_equity_months_higher_fees`。两个诊断均记录逐月最小下单量和仓位档位拒单次数。
+
+```bash
+curl -fsS 'https://www.okx.com/api/v5/public/position-tiers?instType=SWAP&tdMode=cross&instFamily=BTC-USDT' \
+  -o /tmp/ict-okx-cross-tiers.json
+
+python -m agent.backtest --silver-bullet --silver-bullet-profile session-fvg-1m \
+  --data log/ict-silver-bullet-monthly-2026-12-01/calendar-input \
+  --split 2026-01-01 --cross-leverage 10 --position-tiers /tmp/ict-okx-cross-tiers.json \
+  --mark-4h log/ict-cross10-sweep-2026-12-01/okx-mark-4h.json \
+  --out log/ict-cross10
+```
+
+实验规则 `liquidity-draw` 要求窗口内的 FVG 位移收盘越过事前已确认的结构，
+并用合格的未触及流动性作为固定止盈。5 分钟信号、15 分钟摆动、净 1R 门槛和纽约当天收盘前平仓为 BTC 回放设定。
+`sweep-draw` 加入位移前 60 分钟内刺穿并收回事前流动性价位的条件，同时要求 FVG 确认收盘守住结构突破，
+止损放在扫荡至位移段的极值之外。两种规则均可使用同一行情和费用参数复跑。
+
+`session-fvg-1m`、`session-fvg-3m` 和 `session-fvg-5m` 对照 [ICT Silver Bullet 原课](https://www.youtube.com/watch?v=tRq1hyGGtl4) 的纽约三时段、FVG 与流动性目标。
+中间位移 K 线须在窗口内启动，目标流动性须在位移前确认，并在 FVG 确认时仍未触及。
+使用形态结构止损，按预计费用选最近满足净 1R 的流动性价位，每个窗口最多一次开仓。
+`session-sweep-1m` 加入位移前 15 分钟内刺穿并收回事前流动性的条件。
+`session-reclaim-1m` 允许刺穿后至多用五根 1 分钟 K 线收回，计入刺穿 K 线。
+收回须在 FVG 位移 K 线收盘时完成，第三根确认 K 线也须收在收回价的有利一侧。
+止损保护首次刺穿至位移之间的全部极值，事件记录刺穿和收回时间。
+`session-mss-1m` 和 `session-mss-3m` 用信号周期内左右各两根 K 线确认结构枢轴。
+FVG 中间 K 线须首次收盘穿过已确认枢轴，第三根收盘须守住该价位。
+`session-reclaim-mss-1m` 同时要求流动性扫荡收回，且扫荡发生前结构枢轴须已确认。
+本地结构判定为 [ICT 2022 Mentorship 第 6 集](https://www.youtube.com/watch?v=Bkt8B3kLATQ) 的 BTC 量化对照。
+`session-dealing-range-1m` 要求入场限价位于上一完整纽约日线内，多单低于中点，空单高于中点。
+`session-mss-dealing-range-1m` 同时要求本地结构突破。用上一日高低作为交易区间是 BTC 回放设定。
+`session-external-1m` 和 `session-mss-external-3m` 的初始止盈只使用已确认的日线、周线及已结束时段高低点。
+`session-window-draw-1m` 在窗口开盘锁定最近、且距开盘满足最小空间要求的外部流动性。
+方向由锁定目标决定。等距时等待下个窗口。目标被触及或到期后，本窗口停止新入场。
+信号周期、最小价格空间与净 1R 门槛是 BTC 回放设定。
+
+[ICT Smart Money Technique 原课](https://www.youtube.com/watch?v=isXicdayBwA) 使用市场间背离观察相邻市场。
+BTC 回放用 OKX 的 ETH-USDT-SWAP 作为参照。BTC 刺穿并收回已确认的 15 分钟摆动时，
+ETH 须始终未刺穿同时间枢轴 K 线的对应极值。仅使用已收盘的 K 线，背离在确认后 30 分钟内可供新位移使用。
+`session-smt-1m` 和 `session-mss-smt-3m` 要求同向背离。
+`session-smt-veto-1m` 和 `session-mss-smt-veto-3m` 只跳过位移前已确认的反向背离。
+在全仓 1X 回放命令中选择相应方案并增加 `--smt-reference log/ict-smt/eth-15m.json`。
+ETH 只提供信号参照，仓位、费用和资金费继续按 BTC 计算。
+
+```bash
+python -m agent.backtest.smt --start 2023-11-14 --end 2026-12-01 --out log/ict-smt/eth-15m.json
+```
+
+`session-midpoint-1m` 和 `session-midpoint-5m` 把入场限价放在 FVG 中点，半跳时多单向下、空单向上取整。
+对其他流动性目标方案，用 `--silver-bullet-fvg-entry midpoint` 复用中点挂单规则。
+`--silver-bullet-min-gap-bps 3` 要求缺口高低差至少为计划入场价的 3 bps，可与中点、区间过滤和动态退出组合。
+`--silver-bullet-min-impulse-body-pct 100` 要求位移 K 线实体至少等于其开盘前一小时同周期实体的中位数。
+实体用开盘与收盘价差的绝对值计算，位移和确认两根 K 线都不计入中位数。阈值是 BTC 回放设定。
+用 `--silver-bullet-equal-draw prefer` 优先选择相对等高／等低作为初始止盈，普通流动性价位可作备选。
+用 `--silver-bullet-equal-draw only` 仅回放相对等高／等低。两处摆动均需确认，同为 15 分钟摆动高点或低点。
+第二处枢轴距首处极值最多 3 bps，并且不得刺穿该极值。首处极值为目标，距首处枢轴 24 小时后到期。
+价格簇须在位移或反转回踩开盘时已经确认，挂单时须仍未触及。周期、价差和有效期是 BTC 回放设定。
+[ICT Mentorship · Liquidity Runs](https://www.youtube.com/watch?v=22XkhpJR5eA)
+`session-daily-bias-1m` 用上一根完整纽约日线定方向，收涨且收在上半区只看多，收跌且收在下半区只看空。
+`session-daily-midpoint-1m` 同时使用日线方向和 FVG 中点。
+
+`session-ny-open-breakout-5m` 在纽约上午窗口使用 09:30–10:00 的完整区间。
+位移与 FVG 确认均须收在同向边界之外，且 10:00 后至确认期间未刺穿反向边界。
+`session-single-sided-range-5m` 使用各窗口前 30 分钟的完整区间，跳过同向收破且已刺穿反向边界的形态。
+区间长度和过滤条件是 BTC 回放设定。 [ICT Opening Range Theory](https://www.youtube.com/watch?v=Zm9Q0NDRxoY)
+
+`session-ifvg-1m`、`session-ifvg-3m` 和 `session-ifvg-5m` 回放反转 FVG。由原缺口形成，到收盘穿过远端，
+再到反向回踩确认，都须发生在同一纽约入场窗口。首次触及反转近缘的回踩须守住远缘并收回近缘之外。
+确认后在近缘挂限价等下一次回踩，止损在远缘外一跳，止盈使用回踩前已确认且未被触及的流动性。
+`session-fvg-ifvg-5m` 同时回放常规和反转 FVG，同一根信号柱优先反转，每个窗口仍最多成交一次。
+反转条件、周期和挂单方式是 BTC 回放设定。 [ICT IFVG 交易示例](https://www.youtube.com/watch?v=-tuXoqSjO78)
+
+在上述全仓 10X 命令中加入 `--silver-bullet-structural-exits`，可对照结构动态止盈止损。
+结构确认默认使用 3 分钟 K 线。用 `--silver-bullet-exit-structure-minutes` 可选 1、3、5 或 15 分钟。
+持仓后的枢轴左右各需两根 K 线确认。止损只沿有利摆动收紧至极值外一跳。
+止盈可移到较近的对侧枢轴价位，该价位至确认时须仍未回踩，而且扣费后预计收益须至少等于初始计划风险。
+`structural-stop` 等分批方案在首个流动性位成交后，才按新形成的摆动更新余仓止盈。
+余仓的新目标须在首个止盈位之外。结构止损从开仓后即可收紧。
+对原本允许持仓至次日的方案，可用 `--silver-bullet-overnight flat` 在纽约当日 16:00 平仓，
+或用 `--silver-bullet-overnight protected` 仅在按当前止损估算整笔净损益达到零时继续持仓。
+用 `--silver-bullet-next-window-exit flat` 可在下一启用的 Silver Bullet 入场窗口开盘平仓。
+选择 `protected` 时仅在按当前止损估算的整笔净损益低于零时平仓。该分钟开盘已触发的止盈止损优先。
+估算计入首批已实现收益、已结算资金费、开平仓手续费和止损滑点。
+所有更新从确认后的下一分钟生效，保留原来的费用和成交规则。
+`*.events.jsonl` 记录更新时刻、枢轴和新旧价位。
+同时加入 `--silver-bullet-confirmed-structure-stop`，止损收紧前还须等待同一结构周期收盘突破前一对侧枢轴。
+多单等待收破前一摆动高点，空单等待收破前一摆动低点。默认两处枢轴均须形成于入场后。
+候选止损价先被触及则取消该次收紧。回放事件记录确认时刻和突破价位。
+用 `--silver-bullet-seed-stop-reference` 可将开仓前一小时内确认且尚未被收盘突破的对侧枢轴作为首次突破的参考。
+多单参考高于入场的高点，空单参考低于入场的低点。实际止损枢轴仍须形成于开仓后。
+可用 `--silver-bullet-stop-break-during-confirmation` 将枢轴右侧第一根 K 线的收盘突破纳入判断。
+第二根须收在相同突破一侧。止损等两根收盘确认后才生效。
+指定 `protected` 时，这类突破只在新止损预计能保护整笔净损益的情况下收紧止损。
+用 `--silver-bullet-protect-stop-before-target-move` 可在当前止损预计能保护整笔净损益后，
+再将止盈移向较近的结构。估算计入首批已实现收益、已结算资金费、开平仓手续费及止损滑点。
+用 `--silver-bullet-target-current-risk` 可按当前止损重算动态止盈的收益要求。
+候选止盈的整笔预计净收益须为正，且覆盖当前止损对应的整笔预计净亏损。
+两种退出情景均计入首批已实现收益、已结算资金费和手续费，止损情景也计入滑点。
+同时指定 `--silver-bullet-target-min-initial-r 0.5`，仅在整笔预计净收益还达到计划初始风险的 0.5 倍时缩近止盈。
+这项门槛只用于移动动态止盈，分批后仍按整笔仓位的计划初始风险计算。
+可用 `--silver-bullet-fvg-failure-closes 1` 或 `2` 对照入场 FVG 失效后的提前退出。
+加上 `--silver-bullet-fvg-failure-on-signal` 时改用信号周期，且只计完整处于成交后的 K 线。
+结构止损方案可用 `--silver-bullet-fvg-failure-at-origin`，将失效价设为 FVG 前两根 K 线的保护极值。
+`--silver-bullet-fvg-origin-structure-exit` 在首批止盈前检查信号周期的反向结构失效。先在 FVG 远缘的有利一侧确认开仓后的支撑或阻力枢轴。
+反向 K 线收盘同时穿过该枢轴与 FVG 前两根 K 线的保护极值时，下一分钟开盘平仓。适用于启用动态结构退出的常规 FVG 回放。
+持仓时连续 1 或 2 根 1 分钟 K 线严格收在 FVG 远端之外，下一根的开盘按市价、吃单费和市价退出滑点结算。
+影线和收在远端价位均不触发。下一根开盘已触发的止盈止损仍优先。
+用 `--entry-through-ticks 0` 可单独测试限价开仓触价即成交的假设。止盈仍要求穿过限价一跳。
+`structural-stop-10x` 的开仓限价按 Post Only 模拟。分钟线首笔成交价若在新挂单生效时已经严格越过限价，
+回放以 `post_only_cross` 撤单。已挂出的订单继续按原有穿透条件成交。分钟线首笔成交价是模拟所用代理，交易所按盘口撮合。 [OKX Post Only 订单](https://www.okx.com/docs-v5/en/#order-book-trading-trade-post-place-order)
+
+`--mark-4h` 读取已收线的 OKX BTC-USDT-SWAP 4 小时标记价 JSON，每行为时间戳、开盘、最高、最低、收盘。
+回测在报告中用所有覆盖持仓的标记价高低点验证权益能否覆盖该仓位档位的维持保证金及强平吃单费。
+如果缺少标记价、成交无法结算或区间触及保证金门槛，报告将该窗口标为未能确认。
+复跑已生成的报告时沿用对应的仓位档位和标记价快照。所有费用基于回放假设。
+
+## ICT 策略预览接口
+
+`POST /analysis/ict-preview` 用确认后的分钟线运行 BTC-USDT-SWAP 纸面回放。它与命令行的 `--silver-bullet --silver-bullet-profile structural-stop-10x --position-tiers <路径>` 共用策略配置。仓位采用全仓 10×，入场使用 3 分钟 FVG，动态止盈止损使用 15 分钟确认结构。若某 UTC 月已开仓至少 30 次，且空仓时月净收益达到 50%，当月停止新挂单。接口的成本假设为挂单 2 bps、吃单 5 bps、止损及市价退出滑点 2 bps。它使用请求里的行情和历史资金费，所有执行均在本地模拟。
+
+请求体包含以下字段。
+
+- `start_ms` 是纸面交易开始的 UTC 毫秒时间。此前的分钟线用于预热。至少覆盖前一个完整纽约交易日，外部流动性最长回看 20 天。复核既有回测时使用同一段预热行情。
+- `equity_usdt` 是起始纸面权益。价格、费率和合约张数可用十进制字符串传递。
+- `instrument` 包含 OKX 的 `instId`、`tickSz`、`lotSz`、`minSz`、`ctVal`、`ctMult`。该入口接收 `BTC-USDT-SWAP`。
+- `cross_tiers` 包含全仓档位的 `instFamily`、`maxSz`、`maxLever`、`imr`。按支持 10× 的档位和手续费预留计算可用仓位。
+- `candles` 最多包含 60 天连续 1 分钟线，可覆盖完整月份及其预热区间。每行是 `[ts, open, high, low, close, "1"]`，按时间升序。最后一位取自 OKX `confirm` 字段。[OKX 历史 K 线](https://www.okx.com/docs-v5/en/#order-book-trading-market-data-get-candlesticks-history)
+- `funding` 可选，每行是 `[ts, rate, mark_price]`。省略时响应的 `funding_input_supplied` 为 `false`，纸面权益只包含所供费率。
+
+`as_of_ms` 是最后一根分钟线的收盘时刻。`active` 为空时没有模拟仓位和挂单，`expiry_due` 表示挂单已到有效期截止时刻。确认结构失效后，`active.scheduled_market_exit` 提供市价退出原因和可执行的下一分钟开盘时间。模拟平仓以该分钟的开盘执行结果为准。`monthly_equity` 返回截至该时点的逐月纸面权益与开仓次数，`monthly_targets` 仅统计完整 UTC 月。`monthly_target_locked` 显示当前 UTC 月的新挂单是否因达标而锁定。长期月度验收另用连续回放及独立标记价保证金核验。
+
 ## MCP 工具列表
 
 | 名称 | 说明 |

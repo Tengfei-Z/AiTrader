@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import json
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 import httpx
@@ -33,6 +34,7 @@ class OKXClient:
         params: dict[str, Any] | None = None,
         body: dict[str, Any] | None = None,
         auth: bool = True,
+        retry_on_transport_error: bool = True,
     ) -> Any:
         timestamp = datetime.now(tz=timezone.utc).isoformat(timespec="milliseconds").replace(
             "+00:00", "Z"
@@ -71,7 +73,7 @@ class OKXClient:
                 }
             )
 
-        max_retries = max(0, int(self._settings.okx_http_max_retries))
+        max_retries = max(0, int(self._settings.okx_http_max_retries)) if retry_on_transport_error else 0
         base_delay = max(0.0, float(self._settings.okx_http_retry_backoff))
         total_attempts = max_retries + 1
         last_error: Exception | None = None
@@ -91,6 +93,10 @@ class OKXClient:
                 break
             except RETRYABLE_EXCEPTIONS as exc:
                 last_error = exc
+                if not retry_on_transport_error:
+                    raise ExternalServiceError(
+                        "OKX order submission outcome is unknown after a transport failure"
+                    ) from exc
                 if attempt >= total_attempts:
                     raise ExternalServiceError(
                         f"OKX request failed after {max_retries} retries: {exc}"
@@ -307,7 +313,16 @@ class OKXClient:
     async def place_order(self, order: dict[str, Any]) -> Any:
         """Submit an order payload to OKX."""
 
-        return await self._request("POST", "/api/v5/trade/order", body=order)
+        response = await self._request(
+            "POST", "/api/v5/trade/order", body=order, retry_on_transport_error=False,
+        )
+        rows = response.get("data") if isinstance(response, dict) else None
+        if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
+            raise ExternalServiceError("OKX returned an invalid order acknowledgement")
+        row = rows[0]
+        if row.get("sCode") not in ("0", 0) or not row.get("ordId"):
+            raise ExternalServiceError(f"OKX order was not accepted: {row.get('sCode')} {row.get('sMsg', '')}")
+        return response
 
     async def set_leverage(
         self,
@@ -331,7 +346,22 @@ class OKXClient:
         if pos_side:
             payload["posSide"] = pos_side
 
-        return await self._request("POST", "/api/v5/account/set-leverage", body=payload)
+        response = await self._request("POST", "/api/v5/account/set-leverage", body=payload)
+        rows = response.get("data") if isinstance(response, dict) else None
+        if isinstance(rows, list):
+            for row in rows:
+                if not isinstance(row, dict) or row.get("mgnMode") != mgn_mode:
+                    continue
+                if inst_id and inst_id.endswith("-SWAP") and row.get("instId") != inst_id:
+                    continue
+                if pos_side and row.get("posSide") != pos_side:
+                    continue
+                try:
+                    if Decimal(str(row.get("lever"))) == Decimal(lever):
+                        return response
+                except InvalidOperation:
+                    continue
+        raise ExternalServiceError("OKX did not confirm the requested leverage")
 
     async def cancel_order(
         self,

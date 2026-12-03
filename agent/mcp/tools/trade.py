@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from decimal import Decimal, InvalidOperation
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -22,7 +23,7 @@ class PlaceOrderInput(BaseModel):
     pos_side: Literal["long", "short", "net"] | None = Field(
         None,
         alias="posSide",
-        description="持仓方向（long/short/net），SWAP 合约必填",
+        description="双向持仓用 long 或 short，净持仓可传 net 或省略。仅用于期货和永续。",
     )
     ord_type: str = Field(..., alias="ordType", description="订单类型，limit/market 等")
     size: str = Field(..., alias="sz", description="下单数量")
@@ -59,9 +60,10 @@ async def place_order_tool(order: PlaceOrderInput) -> dict[str, Any]:
     """
     提交交易订单。
 
-    LLM 调用时只需明确基础字段（`instId`/`tdMode`/`side`/`posSide`/`sz`），止盈止损目前非必需；
-    若需附加算法单，可自行传入 `attachAlgoOrds`，每个条目需自备 `algoSide`/`algoOrdType`/`triggerPx`/`px` 等字段。
-    自定义杠杆倍数时，额外提供 `lever`（例如 `10` 代表 10x），工具会在下单前调用 `/account/set-leverage` 保证目标倍数生效；不提供则沿用 OKX 账户当前设置。
+    指定合约、交易模式、买卖方向、订单类型与数量。双向持仓按实际持仓方向填写 `posSide`。
+    附带止盈止损使用 `attachAlgoOrds`，例如 `tpTriggerPx`、`tpOrdPx`、`slTriggerPx` 和 `slOrdPx`。
+    全仓或逐仓可提供 `lever`（例如 `10`）。收到杠杆确认后才提交订单。
+    省略 `lever` 时沿用账户设置。
 
     示例：
     ```json
@@ -73,30 +75,30 @@ async def place_order_tool(order: PlaceOrderInput) -> dict[str, Any]:
         "posSide": "net",
         "ordType": "market",
         "sz": "0.1",
-        "lever": "5"
+        "lever": "10"
       }
     }
     ```
     """
 
-    payload = order.model_dump(by_alias=True, exclude_none=True)
-
-    # 根据交易模式自动调整posSide参数
-    # 对于全仓模式(cross)，posSide必须为"net"
-    # 对于逐仓模式(isolated)，posSide可以是"long"或"short"
-    td_mode = payload.get("tdMode", "").lower()
-    if td_mode == "cross" and "posSide" in payload:
-        payload["posSide"] = "net"
-    
-    if order.lever:
-        td_mode_normalized = order.td_mode.lower()
-        if td_mode_normalized in {"cross", "isolated"}:
-            await okx_client.set_leverage(
-                inst_id=order.inst_id,
-                lever=order.lever,
-                mgn_mode=td_mode_normalized,
-                pos_side=order.pos_side if td_mode_normalized == "isolated" else None,
-            )
+    payload = order.model_dump(by_alias=True, exclude_none=True, exclude={"lever"})
+    if order.lever is not None:
+        try:
+            leverage = Decimal(order.lever)
+        except InvalidOperation as exc:
+            raise ValueError("lever must be a finite positive number") from exc
+        if not leverage.is_finite() or leverage <= 0:
+            raise ValueError("lever must be a finite positive number")
+        td_mode = order.td_mode.lower()
+        if td_mode not in {"cross", "isolated"}:
+            raise ValueError("lever requires cross or isolated trading mode")
+        payload["tdMode"] = td_mode
+        await okx_client.set_leverage(
+            inst_id=order.inst_id,
+            lever=order.lever,
+            mgn_mode=td_mode,
+            pos_side=order.pos_side if td_mode == "isolated" and order.pos_side in {"long", "short"} else None,
+        )
 
     response = await okx_client.place_order(payload)
     return wrap_response(response)
