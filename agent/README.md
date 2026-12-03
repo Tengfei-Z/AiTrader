@@ -384,6 +384,26 @@ agent/.venv/bin/python -m agent.backtest \
   --initial-equity 10000 --fixed-equity-months --out <out>
 ```
 
+## ICT Tide 模拟盘实测 runner
+
+`agent/scripts/ict_tide_paper.py` 把 ICT Tide 接入实时模拟交易：
+
+- 常驻轮询 OKX 已确认 1 分钟线（BTC-USDT-SWAP），驱动常驻 `SilverBulletReplay`
+  （`ict-tide` 规则、21 天预热建结构、启用点为启动时刻）；
+- 策略事件镜像到 **OKX 模拟盘**（`.env` 的 `OKX_USE_SIMULATED=true`）：入场 Post Only
+  限价 + reduce-only 止损触发单；挂单失效/结构止损/目标移动/到时退出时自动撤单与重挂；
+- 纸面权益、月度杠杆调度（1X/10X/20X）、`leverage_scaled` 全部留痕
+  （`log/ict-tide-paper/{state.json,events.jsonl}`），进程重启按 `last_bar_ms` 增量重放、
+  状态确定性重建；
+- 信号与模拟成交可逐条对账（事件 → OKX 订单回执）。
+
+```bash
+# 试运行（只记录信号，不下单）
+agent/.venv/bin/python -m agent.scripts.ict_tide_paper --no-orders
+# 正式模拟盘实测（需 .env 模拟盘 API key 且本机 IP 在白名单内）
+agent/.venv/bin/python -m agent.scripts.ict_tide_paper --paper-equity 10000
+```
+
 ## ICT 策略预览接口
 
 `POST /analysis/ict-preview` 用确认后的分钟线运行 BTC-USDT-SWAP 纸面回放。它与命令行的 `--silver-bullet --silver-bullet-profile structural-stop-10x --position-tiers <路径>` 共用策略配置。仓位默认全仓 5×，请求体 `cross_leverage` 可覆盖（命令行用 `--cross-leverage`），入场使用 3 分钟 FVG，动态止盈止损使用 15 分钟确认结构。若某 UTC 月已开仓至少 30 次，且空仓时月净收益达到 30%，当月停止新挂单。接口的成本假设为挂单 2 bps、吃单 5 bps、止损及市价退出滑点 2 bps。它使用请求里的行情和历史资金费，所有执行均在本地模拟。

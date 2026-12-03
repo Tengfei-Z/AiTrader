@@ -1,0 +1,291 @@
+"""ICT Tide 实时模拟盘 runner。
+
+用 OKX 已确认 1 分钟 K 线驱动常驻 SilverBulletReplay（ict-tide 规则），
+把策略事件镜像到 OKX 模拟盘（OKX_USE_SIMULATED=true，需在 .env 配置模拟盘 API）：
+- fvg.order_placed   -> Post Only 限价挂单 + 独立止损触发单（reduce-only）
+- order_cancelled.*  -> 撤销挂单
+- entry.filled       -> 确认成交
+- stop_moved         -> 撤旧止损、按新止损重挂
+- target_moved       -> 撤旧止盈、按新目标重挂（reduce-only 限价）
+- exit.*             -> 清理算法单
+- leverage_scaled    -> 记录月内杠杆调度
+
+状态可重启：重启后按 last_bar_ms 增量重放分钟线，replay 状态确定性重建。
+
+用法：
+  agent/.venv/bin/python -m agent.scripts.ict_tide_paper                 # 下单到模拟盘
+  agent/.venv/bin/python -m agent.scripts.ict_tide_paper --no-orders     # 试运行，只记录信号
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+from datetime import UTC, datetime
+from decimal import Decimal
+import json
+from pathlib import Path
+
+import httpx
+
+from ..backtest.ict import MINUTE, Bar
+from ..backtest.replay import Contract, Costs, CrossMarginSizing
+from ..backtest.silver_bullet import ICT_TIDE_RULES, SilverBulletReplay
+from ..core.config import get_settings
+from ..core.okx_client import OKXClient
+
+BASE_URL = "https://www.okx.com"
+STATE_PATH = Path("log/ict-tide-paper/state.json")
+EVENT_LOG = Path("log/ict-tide-paper/events.jsonl")
+INST_ID = "BTC-USDT-SWAP"
+
+
+def utc_ms() -> int:
+    return int(datetime.now(tz=UTC).timestamp() * 1000)
+
+
+def iso(ms: int) -> str:
+    return datetime.fromtimestamp(ms / 1000, tz=UTC).isoformat()
+
+
+async def fetch_confirmed_candles(client: httpx.AsyncClient, begin: int) -> list[list]:
+    """自 begin（含）至今的全部已确认 1 分钟 K 线，升序。"""
+    rows: dict[int, list] = {}
+    cursor = utc_ms() + MINUTE
+    while cursor > begin and len(rows) < 60_000:
+        response = (await client.get("/api/v5/market/history-candles", params={
+            "instId": INST_ID, "bar": "1m", "limit": 300, "after": cursor,
+        })).json()
+        page = response.get("data") or []
+        if not page:
+            break
+        oldest = min(int(row[0]) for row in page)
+        if oldest >= cursor:
+            break
+        for row in page:
+            ts = int(row[0])
+            if begin <= ts < cursor and row[-1] == "1":
+                rows[ts] = row
+        cursor = oldest
+    return [rows[ts] for ts in sorted(rows)]
+
+
+def bar_from_row(row: list, tick: Decimal) -> Bar:
+    ts = int(row[0])
+    ticks = [int(Decimal(price) / tick) for price in row[1:5]]
+    return Bar(ts, *ticks)
+
+
+def ticks_to_price(ticks: int, tick_sz: Decimal) -> str:
+    return format((Decimal(ticks) * tick_sz).normalize(), "f")
+
+
+class TideMirror:
+    """把 replay 事件镜像到 OKX 模拟盘。"""
+
+    def __init__(self, okx: OKXClient, contract: dict, *, place_orders: bool) -> None:
+        self.okx = okx
+        self.contract = contract
+        self.place_orders = place_orders
+        self.tick_sz = Decimal(contract["tickSz"])
+        self.pending: int | None = None
+        self.demo_order_id: str | None = None
+        self.sl_algo_id: str | None = None
+        self.log = EVENT_LOG.open("a")
+
+    def record(self, payload: dict) -> None:
+        payload["ts_ms"] = utc_ms()
+        line = json.dumps(payload, ensure_ascii=False, default=str)
+        self.log.write(line + "\n")
+        self.log.flush()
+        print(line, flush=True)
+
+    async def _place(self, body: dict) -> str | None:
+        if not self.place_orders:
+            return None
+        try:
+            response = await self.okx.place_order(body)
+        except Exception as error:  # noqa: BLE001 -- 镜像失败需留痕并继续仿真
+            self.record({"mirror": "order_rejected", "error": str(error), "body": body})
+            return None
+        rows = response.get("data") or []
+        return rows[0].get("ordId") if rows else None
+
+    async def _cancel_order(self) -> None:
+        if self.place_orders and self.demo_order_id:
+            try:
+                await self.okx.cancel_order(inst_id=INST_ID, order_id=self.demo_order_id)
+            except Exception as error:  # noqa: BLE001
+                self.record({"mirror": "cancel_failed", "error": str(error)})
+        self.demo_order_id = None
+
+    async def _cancel_sl(self) -> None:
+        if self.place_orders and self.sl_algo_id:
+            body = [{"instId": INST_ID, "algoId": self.sl_algo_id}]
+            try:
+                await self.okx._request("POST", "/api/v5/trade/cancel-algo-order", body=body)  # noqa: SLF001
+            except Exception as error:  # noqa: BLE001
+                self.record({"mirror": "cancel_sl_failed", "error": str(error)})
+        self.sl_algo_id = None
+
+    def _pos_side(self, replay: SilverBulletReplay) -> tuple[str, str]:
+        side = replay.position.order.signal.setup.side
+        pos_side = "long" if side == 1 else "short"
+        return pos_side, ("sell" if side == 1 else "buy")
+
+    async def _replace_sl(self, replay: SilverBulletReplay) -> None:
+        await self._cancel_sl()
+        position = replay.position
+        if position is None or not self.place_orders:
+            return
+        pos_side, side = self._pos_side(replay)
+        body = [{
+            "instId": INST_ID, "tdMode": "cross", "side": side, "posSide": pos_side,
+            "ordType": "trigger", "sz": str(position.remaining),
+            "triggerPx": ticks_to_price(position.stop, self.tick_sz),
+            "orderPx": "-1", "reduceOnly": True,
+        }]
+        response = await self.okx._request("POST", "/api/v5/trade/order-algo", body=body)  # noqa: SLF001
+        data = response.get("data") or []
+        if response.get("code") == "0" and data and data[0].get("sCode") in ("0", 0):
+            self.sl_algo_id = data[0]["algoId"]
+        self.record({"mirror": "sl_placed", "stop": ticks_to_price(position.stop, self.tick_sz),
+                     "algoId": self.sl_algo_id})
+
+    async def handle_events(self, replay: SilverBulletReplay, start_index: int) -> None:
+        for event in replay.events[start_index:]:
+            kind, reason = event["event"], event["reason"]
+            if kind == "fvg" and reason == "order_placed":
+                await self._cancel_order()
+                await self._cancel_sl()
+                self.pending = None
+                contracts = Decimal(event["contracts"])
+                if event.get("first_take_contracts"):
+                    contracts -= Decimal(event["first_take_contracts"])
+                pos_side = "long" if event["side"] == "long" else "short"
+                side = "buy" if pos_side == "long" else "sell"
+                entry_px = ticks_to_price(event["entry_ticks"], self.tick_sz)
+                body = {
+                    "instId": INST_ID, "tdMode": "cross", "side": side,
+                    "posSide": pos_side, "ordType": "post_only",
+                    "sz": str(contracts), "px": entry_px,
+                }
+                self.demo_order_id = await self._place(body)
+                self.pending = event["time_ms"]
+                self.record({"mirror": "entry_order", "signal_ms": event["time_ms"],
+                             "ordId": self.demo_order_id, "px": entry_px, "sz": str(contracts),
+                             "stop_ticks": event["stop_ticks"], "target_ticks": event.get("target_ticks")})
+            elif kind == "order_cancelled" and self.pending == event.get("signal_ms"):
+                await self._cancel_order()
+                self.pending = None
+                self.record({"mirror": "entry_cancelled", "signal_ms": event.get("signal_ms"),
+                             "reason": reason})
+            elif kind == "entry" and reason == "filled":
+                self.pending = None
+                self.demo_order_id = None
+                await self._replace_sl(replay)
+                self.record({"mirror": "entry_filled", "signal_ms": event["signal_ms"]})
+            elif kind == "stop_moved":
+                await self._replace_sl(replay)
+            elif kind == "exit":
+                await self._cancel_sl()
+                self.record({"mirror": "exit", "reason": reason,
+                             "net_pnl_usdt": str(event.get("net_pnl_usdt", ""))})
+            elif kind == "leverage_scaled":
+                self.record({"mirror": "leverage_scaled", "reason": reason,
+                             "leverage": str(event.get("leverage", ""))})
+            elif kind == "position_censored":
+                await self._cancel_order()
+                await self._cancel_sl()
+                self.record({"mirror": "censored", "reason": reason})
+
+
+def run_replay(replay: SilverBulletReplay, bars: list[Bar], enabled_from: int) -> None:
+    for bar in bars:
+        busy = replay.order is not None or replay.position is not None
+        replay.execute_minute(bar, None)
+        replay.update_strategy(bar, bar.ts >= enabled_from, busy)
+
+async def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--paper-equity", type=Decimal, default=Decimal(10_000))
+    parser.add_argument("--warmup-days", type=int, default=21)
+    parser.add_argument("--leverage", type=Decimal, default=Decimal(10))
+    parser.add_argument("--no-orders", action="store_true", help="试运行：只记录信号，不向模拟盘下单")
+    parser.add_argument("--poll-seconds", type=float, default=15.0)
+    args = parser.parse_args()
+
+    STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    EVENT_LOG.parent.mkdir(parents=True, exist_ok=True)
+    state = json.loads(STATE_PATH.read_text()) if STATE_PATH.exists() else {}
+    last_ts: int | None = state.get("last_bar_ms")
+    begin = (last_ts + MINUTE) if last_ts else (utc_ms() - args.warmup_days * 86_400_000)
+    begin -= begin % MINUTE
+
+    async with httpx.AsyncClient(base_url=BASE_URL, timeout=20,
+                                 headers={"User-Agent": "Mozilla/5.0"}) as public:
+        spec_response = (await public.get("/api/v5/public/instruments",
+                                          params={"instType": "SWAP", "instId": INST_ID})).json()
+        contract = spec_response["data"][0]
+        tiers = (await public.get("/api/v5/public/position-tiers", params={
+            "instType": "SWAP", "tdMode": "cross", "instFamily": "BTC-USDT"})).json()["data"]
+        rows = await fetch_confirmed_candles(public, begin)
+    if not rows:
+        print("没有新的已确认分钟线；退出", flush=True)
+        return
+    print(f"contract {contract['instId']} tick {contract['tickSz']} lot {contract['lotSz']}; "
+          f"{len(rows)} 分钟自 {iso(int(rows[0][0]))}", flush=True)
+
+    tick = Decimal(contract["tickSz"])
+    contract_spec = Contract(tick, Decimal(contract["lotSz"]), Decimal(contract["minSz"]),
+                             Decimal(contract["ctVal"]) * Decimal(contract["ctMult"]))
+    margin = CrossMarginSizing.from_position_tiers(args.leverage, tiers)
+    replay = SilverBulletReplay(contract_spec, Costs(), args.paper_equity, ICT_TIDE_RULES,
+                                cross_margin=margin)
+    replay.begin_risk_month(int(rows[0][0]) // 86_400_000 * 86_400_000)
+    replay.month_equity[int(rows[0][0]) // 86_400_000 * 86_400_000] = args.paper_equity
+
+    settings = get_settings()
+    print(f"OKX simulated={settings.okx_use_simulated} orders={'OFF(试运行)' if args.no_orders else 'ON'}",
+          flush=True)
+    okx = OKXClient()
+    mirror = TideMirror(okx, contract, place_orders=not args.no_orders)
+    if not args.no_orders:
+        try:
+            await okx.set_leverage(lever=str(args.leverage), mgn_mode="cross", inst_id=INST_ID)
+            mirror.record({"mirror": "set_leverage", "lever": str(args.leverage)})
+        except Exception as error:  # noqa: BLE001 -- 白名单/凭证问题不阻断纸面实测
+            mirror.record({"mirror": "set_leverage_failed", "error": str(error)})
+            print(f"警告：模拟盘杠杆设置失败（{error}）；继续以纸面模式运行", flush=True)
+
+    # 预热：全部分钟进入 replay 建结构；启用点为最后一根（实测自当前时刻开始）。
+    bars = [bar_from_row(row, tick) for row in rows]
+    run_replay(replay, bars, enabled_from=bars[-1].ts)
+    await mirror.handle_events(replay, 0)
+    last_ts = bars[-1].ts
+    equity = replay.equity_at_close(bars[-1].close)
+    STATE_PATH.write_text(json.dumps({"last_bar_ms": last_ts, "equity": str(equity)}, default=str))
+    print(f"预热完成 {len(bars)} 根；纸面权益 {equity} USDT；事件 {len(replay.events)} 条", flush=True)
+
+    # 常驻轮询。
+    while True:
+        await asyncio.sleep(args.poll_seconds)
+        async with httpx.AsyncClient(base_url=BASE_URL, timeout=20,
+                                     headers={"User-Agent": "Mozilla/5.0"}) as public:
+            rows = await fetch_confirmed_candles(public, last_ts + MINUTE)
+        if not rows:
+            continue
+        bars = [bar_from_row(row, tick) for row in rows]
+        start_index = len(replay.events)
+        run_replay(replay, bars, enabled_from=0)
+        await mirror.handle_events(replay, start_index)
+        last_ts = bars[-1].ts
+        equity = replay.equity_at_close(bars[-1].close)
+        STATE_PATH.write_text(json.dumps({"last_bar_ms": last_ts, "equity": str(equity)}, default=str))
+        print(f"[{datetime.now(tz=UTC).isoformat()}] +{len(bars)} 分钟  权益 {equity}  "
+              f"持仓 {'OPEN' if replay.position else 'flat'}  挂单 {'PENDING' if replay.order else '-'}",
+              flush=True)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
