@@ -6,6 +6,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from math import ceil
+from statistics import mean
 from typing import Literal
 
 from .ict import DAY, FIFTEEN, LONG, MINUTE, SHORT, Aggregate, Bar, Setup, Signal, Swings, fvg_entry
@@ -27,24 +28,42 @@ DEFAULT_EXIT_STRUCTURE_MINUTES = 3
 EXIT_STRUCTURE_MINUTES = (1, 3, 5, 15)
 EQUAL_DRAW_TOLERANCE_BPS = 3
 EXTERNAL_DRAW_SOURCES = frozenset({"prior_day", "prior_week", "asia", "london", "new_york_am"})
-MIN_MONTHLY_OPENINGS = 30
-MIN_MONTHLY_NET_RETURN = Decimal("0.50")
+MIN_MONTHLY_OPENINGS = 15
+# 平均每月收益目标；也作为当月开仓达标且空仓后的锁定触发线。
+MIN_MONTHLY_NET_RETURN = Decimal("0.30")
+# 每月收益下限：任何完整月都不得低于该值。
+MIN_MONTHLY_FLOOR_RETURN = Decimal("0.10")
 
 
 def monthly_targets(rows: list[dict]) -> dict:
     months = [row for row in rows if row["full_month"]]
+    rates = [row["net_return"] for row in months if row["net_return"] is not None]
     openings = sum(row["openings"] >= MIN_MONTHLY_OPENINGS for row in months)
     returns = sum(row["net_return"] is not None and row["net_return"] >= MIN_MONTHLY_NET_RETURN for row in months)
     both = sum(row["openings"] >= MIN_MONTHLY_OPENINGS
                and row["net_return"] is not None and row["net_return"] >= MIN_MONTHLY_NET_RETURN for row in months)
+    floor = sum(row["net_return"] is not None and row["net_return"] >= MIN_MONTHLY_FLOOR_RETURN for row in months)
+    average = mean(rates) if rates else None
+    minimum = min(rates) if rates else None
+    complete = bool(months) and len(rates) == len(months)
+    all_full_months_met = complete and both == len(months) and floor == len(months)
+    average_target_met = rates != [] and average >= MIN_MONTHLY_NET_RETURN
+    floor_target_met = complete and floor == len(months)
     return {
         "minimum_openings": MIN_MONTHLY_OPENINGS,
         "minimum_net_return": MIN_MONTHLY_NET_RETURN,
+        "floor_net_return": MIN_MONTHLY_FLOOR_RETURN,
         "full_months": len(months),
         "months_meeting_openings": openings,
         "months_meeting_net_return": returns,
         "months_meeting_both": both,
-        "all_full_months_met": bool(months) and both == len(months),
+        "months_meeting_floor": floor,
+        "average_net_return": average,
+        "minimum_net_return_observed": minimum,
+        "average_target_met": average_target_met,
+        "floor_target_met": floor_target_met,
+        "all_full_months_met": all_full_months_met,
+        "all_acceptance_targets_met": all_full_months_met and average_target_met,
     }
 
 

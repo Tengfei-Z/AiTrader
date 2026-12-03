@@ -798,15 +798,21 @@ class SilverBulletTests(unittest.TestCase):
                     "net_return": Decimal(rate) if rate is not None else None}
 
         result = monthly_targets([
-            month(30, "0.50"), month(50, "-0.10"), month(29, "1"), month(100, None),
+            month(15, "0.30"), month(50, "0.15"), month(14, "1"), month(100, None),
             month(100, "2", full=False),
         ])
         self.assertEqual(result["full_months"], 4)
         self.assertEqual(result["months_meeting_openings"], 3)
         self.assertEqual(result["months_meeting_net_return"], 2)
+        self.assertEqual(result["months_meeting_floor"], 3)
         self.assertEqual(result["months_meeting_both"], 1)
+        self.assertTrue(result["average_target_met"])
+        self.assertFalse(result["floor_target_met"])
         self.assertFalse(result["all_full_months_met"])
-        self.assertTrue(monthly_targets([month(30, "0.50")])["all_full_months_met"])
+        self.assertTrue(monthly_targets([month(15, "0.30")])["all_full_months_met"])
+        self.assertTrue(monthly_targets([
+            month(15, "0.30"), month(20, "0.11"),
+        ])["floor_target_met"])
         self.assertFalse(monthly_targets([])["all_full_months_met"])
 
     def test_smt_requires_a_reclaimed_btc_sweep_without_prior_or_concurrent_eth_break(self):
@@ -1432,7 +1438,7 @@ class SilverBulletTests(unittest.TestCase):
         next_month = int(datetime(2026, 2, 1, tzinfo=UTC).timestamp()) * 1000
         replay.begin_risk_month(start)
         replay.month_equity[start] = Decimal(10_000)
-        replay.month_openings = 29
+        replay.month_openings = 14
         replay.cash = Decimal(15_000)
         open_time = self.start + MINUTE
         setup = Setup(LONG, None, 108_000, 98_000, None, 98_000, 108_000)
@@ -1443,7 +1449,7 @@ class SilverBulletTests(unittest.TestCase):
             bar = Bar(open_time, 99_999, 100_100, 99_900, 100_000)
             replay.execute(bar, None)
             replay.update_strategy(bar, True, True)
-            self.assertEqual(replay.month_openings, 30)
+            self.assertEqual(replay.month_openings, 15)
             self.assertIsNotNone(replay.position)
             self.assertFalse(replay.month_target_locked)
 
@@ -1451,7 +1457,7 @@ class SilverBulletTests(unittest.TestCase):
             replay.execute(bar, None)
             self.assertIsNone(replay.position)
             reached_cash = replay.cash
-            replay.cash = Decimal("14999.99")
+            replay.cash = Decimal("12999.99")
             replay.update_strategy(bar, True, False)
             self.assertFalse(replay.month_target_locked)
             replay.cash = reached_cash
@@ -1460,7 +1466,7 @@ class SilverBulletTests(unittest.TestCase):
             self.assertTrue(replay.month_target_locked)
             self.assertFalse(observe.call_args.kwargs["eligible"])
             event, = (event for event in replay.events if event["event"] == "month_locked")
-            self.assertEqual((event["openings"], event["month_start_ms"], event["cash_usdt"]), (30, start, reached_cash))
+            self.assertEqual((event["openings"], event["month_start_ms"], event["cash_usdt"]), (15, start, reached_cash))
 
             replay.mark_month_end(next_month, 108_050)
             replay.update_strategy(Bar(next_month, 108_050, 108_100, 108_000, 108_050), True, False)
@@ -1474,17 +1480,17 @@ class SilverBulletTests(unittest.TestCase):
         cutoff = self.start + MINUTE
         bar = Bar(self.start, 100_000, 100_100, 99_900, 100_000)
 
-        def close_thirtieth_trade(*_):
-            replay.month_openings = 30
-            replay.cash = Decimal(15_000)
+        def close_fifteenth_trade(*_):
+            replay.month_openings = 15
+            replay.cash = Decimal(13_000)
 
-        with patch.object(replay, "execute", side_effect=close_thirtieth_trade):
+        with patch.object(replay, "execute", side_effect=close_fifteenth_trade):
             stats = replay.run([bar], {}, self.start, self.start, cutoff, finalize=False)
 
         self.assertTrue(replay.month_target_locked)
         self.assertEqual(replay.risk_month_start, self.start)
-        self.assertEqual(replay.month_openings, 30)
-        self.assertEqual(stats["monthly_equity"][0]["closing_equity_usdt"], Decimal(15_000))
+        self.assertEqual(replay.month_openings, 15)
+        self.assertEqual(stats["monthly_equity"][0]["closing_equity_usdt"], Decimal(13_000))
         locked, = (event for event in replay.events if event["event"] == "month_locked")
         self.assertEqual(locked["time_ms"], cutoff)
 

@@ -23,7 +23,8 @@ from .smt import REFERENCE_INSTRUMENT, SMT_VALID_FOR, load_reference
 from .replay import RISK_FRACTION, Contract, Costs, CrossMarginSizing, Replay, monthly_segments
 from .silver_bullet import (
     DEFAULT_SILVER_BULLET_PROFILE, ENTRY_WINDOWS, ENTRY_WINDOW_NAMES, EXIT_STRUCTURE_MINUTES, LIQUIDITY_DRAW_RULES,
-    MIN_MONTHLY_NET_RETURN, MONTHLY_GROWTH_RULES, MONTHLY_PROTECTION_RULES, MONTHLY_RETENTION_RULES, SESSION_FVG_RULES,
+    MIN_MONTHLY_NET_RETURN, MIN_MONTHLY_OPENINGS, MONTHLY_GROWTH_RULES, MONTHLY_PROTECTION_RULES,
+    MONTHLY_RETENTION_RULES, SESSION_FVG_RULES,
     STRUCTURAL_STOP_10X_LEVERAGE, STRUCTURAL_STOP_10X_PROFILE, STRUCTURAL_STOP_10X_RULES, STRUCTURAL_STOP_RULES,
     SWEEP_DRAW_RULES, SilverBulletReplay, SilverBulletRules, monthly_targets,
 )
@@ -280,7 +281,8 @@ DAILY_DISPLACEMENT_NOTE = (
     "扫荡后须收回流动性价位，并由新收盘突破确认 MSS。该突破 K 线须为同向 FVG 的中间一根，"
     "FVG 须落在截至突破 K 线收盘的位移区间内，第三根只确认缺口及突破是否守住。"
 )
-MONTHLY_RETURN_COLUMNS = "完整月有结果 | ≥30 笔 | ≥50% | 双达标 | 月收益中位数 | 最好月 | 最差月"
+MONTHLY_RETURN_COLUMNS = ("完整月有结果 | ≥15 笔 | ≥30% | ≥10% 下限 | 双达标 "
+                          "| 月收益中位数 | 最好月 | 最差月")
 
 
 def fixed_equity_months(make_replay: Callable[[], Replay], bars: list[Bar], funding: dict[int, tuple[Decimal, Decimal]],
@@ -323,7 +325,8 @@ def monthly_return_cells(stats: dict) -> str:
                     else "— | — | —")
     targets = stats["monthly_targets"]
     return (f'{len(rates)}/{len(months)} | {targets["months_meeting_openings"]} | '
-            f'{targets["months_meeting_net_return"]} | {targets["months_meeting_both"]} | {distribution}')
+            f'{targets["months_meeting_net_return"]} | {targets["months_meeting_floor"]} | '
+            f'{targets["months_meeting_both"]} | {distribution}')
 
 
 def write_mentorship_report(path: Path, results: dict, windows: dict, initial: Decimal,
@@ -409,7 +412,7 @@ def write_mentorship_report(path: Path, results: dict, windows: dict, initial: D
         "", "## 完整 UTC 月净收益", "",
         "用每月首尾权益计算净收益，计入手续费、滑点和资金费。费用压力使用 4 bps 挂单费、8 bps 吃单费。", "",
         f"| 窗口 | {MONTHLY_RETURN_COLUMNS} | 累计净收益 | 最大回撤 |",
-        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for name, stats in results.items():
         lines.append(f'| {name} | {monthly_return_cells(stats)} | {stats["net_return"]:+.2%} '
@@ -779,9 +782,12 @@ def write_silver_bullet_report(path: Path, results: dict, windows: dict, initial
         f"费用压力下为 {stress_positive} / {len(complete)}。"
         "按连续回放的月初、月末权益差计算，跨月持仓按月末最后一分钟收盘估值。"
         "首尾不足整月的记录单列。缺失分钟线或边界权益的月份显示为 —。", "",
-        f'至少 30 次开仓的完整月有 {targets["months_meeting_openings"]} 个，'
-        f'净收益至少 50% 的完整月有 {targets["months_meeting_net_return"]} 个，'
-        f'同时达到两项目标的完整月有 {targets["months_meeting_both"]} 个。', "",
+        f'至少 {targets["minimum_openings"]} 次开仓的完整月有 {targets["months_meeting_openings"]} 个，'
+        f'净收益至少 {targets["minimum_net_return"]:.0%} 的完整月有 {targets["months_meeting_net_return"]} 个，'
+        f'不低于 {targets["floor_net_return"]:.0%} 下限的完整月有 {targets["months_meeting_floor"]} 个，'
+        f'同时达到开仓与 {targets["minimum_net_return"]:.0%} 的完整月有 {targets["months_meeting_both"]} 个。'
+        f'平均月收益目标（≥{targets["minimum_net_return"]:.0%}）{"已达成" if targets["average_target_met"] else "未达成"}，'
+        f'逐月下限目标（≥{targets["floor_net_return"]:.0%}）{"已达成" if targets["floor_target_met"] else "未达成"}。', "",
     ]
     if rates:
         lines += [f"有完整数据的月份中，月净收益率平均 {mean(rates):+.3%}，"
@@ -839,7 +845,8 @@ def write_cross_report(path: Path, results: dict, margin: CrossMarginSizing, pro
         if silver_rules.post_only_entry:
             lines += ["- 开仓按 Post Only 模拟。生效分钟的开盘成交价严格穿过新限价时撤单。", ""]
         if silver_rules.lock_monthly_targets:
-            lines += ["- UTC 月内开仓达到 30 次且空仓时的净收益达到 50%，暂停新挂单直至下个月。", ""]
+            lines += [f"- UTC 月内开仓达到 {MIN_MONTHLY_OPENINGS} 次且空仓时的净收益达到 "
+                      f"{MIN_MONTHLY_NET_RETURN:.0%}，暂停新挂单直至下个月。", ""]
         if silver_rules.liquidity_draw:
             lines += [*liquidity_draw_notes(silver_rules), ""]
         else:
@@ -900,7 +907,7 @@ def write_cross_report(path: Path, results: dict, margin: CrossMarginSizing, pro
         ]
     lines += [
         f"| 窗口 | 开仓 | {MONTHLY_RETURN_COLUMNS} | 累计净收益 | 最大回撤 | 强平核验 |",
-        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
     ]
     audit_status = {"verified": "通过", "indeterminate": "未能确认", "not_run": "未核验"}
     for name, stats in results.items():
@@ -918,7 +925,7 @@ def write_cross_report(path: Path, results: dict, margin: CrossMarginSizing, pro
         lines += ["### 每月独立本金诊断", "",
                   "每个完整 UTC 月以同一笔初始本金独立回放，月前行情仅预热指标。主验收仍使用连续复利。", "",
                   f"| 口径 | {MONTHLY_RETURN_COLUMNS} |",
-                  "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+                  "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
                   f"| 独立本金，基准费用 | {monthly_return_cells(fixed_months)} |"]
         if fixed_months_higher_fees is not None:
             lines.append(f"| 独立本金，高费用 | {monthly_return_cells(fixed_months_higher_fees)} |")
@@ -994,7 +1001,7 @@ def main() -> None:
     parser.add_argument("--silver-bullet-structural-exits", action="store_true",
                         help="Update stop and target from confirmed post-entry swings")
     parser.add_argument("--silver-bullet-lock-monthly-targets", action="store_true",
-                        help="Suspend new orders until the next UTC month once flat with 30 fills and a 50% net return")
+                        help="Suspend new orders until the next UTC month once flat with 15 fills and a 30% net return")
     parser.add_argument("--silver-bullet-disable-calendar-quota", action="store_true",
                         help="Allow legacy Silver Bullet profiles to use the per-day limit without accumulating a trade per day")
     parser.add_argument("--silver-bullet-entry-windows", choices=ENTRY_WINDOW_NAMES, nargs="+",

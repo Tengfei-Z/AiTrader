@@ -116,7 +116,7 @@ python -m agent.backtest --liquidity-matrix \
 保护价格预估双边手续费和止损滑点。资金费和跳空后实际成交价仍按回放记账。
 加上 `--mentorship-profile structure` 可复跑上一版的日周中点方向、FVG 止损和分批止盈规则。
 仓位受风险预算和含入场手续费的现金上限约束。现金成为约束时按合约步进缩量。
-报告包含全区间、前段、后段及费用压力统计，并按完整 UTC 月统计开仓至少 30 次、净收益至少 50% 和同时达标的月份。
+报告包含全区间、前段、后段及费用压力统计，并按完整 UTC 月统计开仓至少 15 次、净收益至少 30%、不低于 10% 下限和同时达标的月份，另给出平均月收益与是否达成平均、下限目标。
 逐月权益及收益率保存在 `summary.json` 的 `monthly_equity` 中。
 
 ```bash
@@ -142,7 +142,7 @@ ICT Silver Bullet 以纽约时间 03:00–04:00、10:00–11:00 和 14:00–15:0
 后续单笔风险预算最多使用平仓权益超出保留线部分的 20%。
 每个 UTC 日增加一次开仓额度，按成交扣减，每日最多开仓两次，每个窗口最多成交一次。
 用 `--silver-bullet-disable-calendar-quota` 可仅使用每日和每窗口的成交限制。
-用 `--silver-bullet-lock-monthly-targets` 可在当月开仓至少 30 次、完全平仓后净收益达到 50% 时，
+用 `--silver-bullet-lock-monthly-targets` 可在当月开仓至少 15 次、完全平仓后净收益达到 30% 时，
 暂停新挂单至下一 UTC 月。持仓期间仍按配置的结构规则管理止盈止损。
 `--silver-bullet-daily-cap 3` 将 UTC 日内开仓上限设为三笔。每个窗口仍受单独限制，同时最多持有一笔仓位。
 用 `--silver-bullet-entry-windows` 可在 `london`、`new_york_am`、`new_york_pm` 中选择启用的纽约时间入场窗口。
@@ -340,7 +340,7 @@ python -m agent.backtest.smt --start 2023-11-14 --end 2026-12-01 --out log/ict-s
 
 ## ICT 策略预览接口
 
-`POST /analysis/ict-preview` 用确认后的分钟线运行 BTC-USDT-SWAP 纸面回放。它与命令行的 `--silver-bullet --silver-bullet-profile structural-stop-10x --position-tiers <路径>` 共用策略配置。仓位采用全仓 10×，入场使用 3 分钟 FVG，动态止盈止损使用 15 分钟确认结构。若某 UTC 月已开仓至少 30 次，且空仓时月净收益达到 50%，当月停止新挂单。接口的成本假设为挂单 2 bps、吃单 5 bps、止损及市价退出滑点 2 bps。它使用请求里的行情和历史资金费，所有执行均在本地模拟。
+`POST /analysis/ict-preview` 用确认后的分钟线运行 BTC-USDT-SWAP 纸面回放。它与命令行的 `--silver-bullet --silver-bullet-profile structural-stop-10x --position-tiers <路径>` 共用策略配置。仓位采用全仓 10×，入场使用 3 分钟 FVG，动态止盈止损使用 15 分钟确认结构。若某 UTC 月已开仓至少 15 次，且空仓时月净收益达到 30%，当月停止新挂单。接口的成本假设为挂单 2 bps、吃单 5 bps、止损及市价退出滑点 2 bps。它使用请求里的行情和历史资金费，所有执行均在本地模拟。
 
 请求体包含以下字段。
 
