@@ -984,6 +984,8 @@ def main() -> None:
                         help="First day of the later evaluation window (UTC)")
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--initial-equity", type=Decimal, default=Decimal(10_000))
+    parser.add_argument("--maker-bps", type=Decimal, help="Override the baseline maker fee (bps)")
+    parser.add_argument("--taker-bps", type=Decimal, help="Override the baseline taker fee (bps)")
     parser.add_argument("--entry-through-ticks", type=int,
                         help="Override entry limit trade-through ticks while preserving the target fill rule")
     parser.add_argument("--cross-leverage", type=Decimal, help="Use all available equity at this cross leverage")
@@ -1412,6 +1414,17 @@ def main() -> None:
         parser.error("Expected warmup < start < split < end")
     args.out.mkdir(parents=True, exist_ok=True)
     baseline = Costs(entry_through_ticks=args.entry_through_ticks)
+    if args.maker_bps is not None or args.taker_bps is not None:
+        if not args.silver_bullet or args.cross_leverage is None:
+            parser.error("--maker-bps/--taker-bps require --silver-bullet with cross margin")
+        try:
+            baseline = replace(
+                baseline,
+                maker_bps=args.maker_bps if args.maker_bps is not None else baseline.maker_bps,
+                taker_bps=args.taker_bps if args.taker_bps is not None else baseline.taker_bps,
+            )
+        except ValueError as exc:
+            parser.error(str(exc))
     windows = {
         "full": ("全区间", start, end),
         "early": ("前段", start, args.split),
