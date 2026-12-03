@@ -1084,6 +1084,8 @@ def main() -> None:
     parser.add_argument("--silver-bullet-draw-sources", nargs="+",
                         choices=sorted(KNOWN_DRAW_SOURCES),
                         help="Restrict initial liquidity targets to these confirmed pool sources")
+    parser.add_argument("--silver-bullet-protect-entry-at-net-r", type=Decimal,
+                        help="Move the stop to the fee-adjusted entry once a close reaches this multiple of the initial risk")
     parser.add_argument("--silver-bullet-fvg-stop-switch-bps", type=int,
                         help="Switch from the hourly stop to the FVG stop at this baseline distance, or always with 0")
     parser.add_argument("--silver-bullet-fvg-stop-min-bps", type=int,
@@ -1285,6 +1287,10 @@ def main() -> None:
         if not args.silver_bullet:
             parser.error("--silver-bullet-draw-sources requires --silver-bullet")
         silver_rules = replace(silver_rules, draw_sources=tuple(args.silver_bullet_draw_sources))
+    if (protect_r := args.silver_bullet_protect_entry_at_net_r) is not None:
+        if not args.silver_bullet or not protect_r.is_finite() or protect_r <= 0:
+            parser.error("--silver-bullet-protect-entry-at-net-r requires --silver-bullet and a finite positive R")
+        silver_rules = replace(silver_rules, protect_entry_at_net_r=protect_r)
     if args.silver_bullet_adaptive_first_take:
         try:
             silver_rules = replace(silver_rules, adjust_first_take_for_entry=True)

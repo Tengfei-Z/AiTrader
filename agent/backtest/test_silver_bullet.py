@@ -817,6 +817,36 @@ class SilverBulletTests(unittest.TestCase):
                     else:
                         self.assertIsNone(signal)
 
+    def test_break_even_protection_triggers_on_a_closed_bar_for_both_sides(self):
+        for side in (LONG, SHORT):
+            with self.subTest(side=side):
+                def price(ticks):
+                    return 10_000 + side * (ticks - 10_000)
+
+                def bar(ts, opening, high, low, close):
+                    lo, hi = sorted(map(price, (low, high)))
+                    return Bar(ts, price(opening), hi, lo, price(close))
+
+                unit = Decimal(1)
+                contract = Contract(unit, unit, unit, Decimal("0.01"))
+                rules = replace(SilverBulletRules(), protect_entry_at_net_r=unit)
+                replay = SilverBulletReplay(contract, Costs(), Decimal(10_000), rules)
+                opening = local_ms(date(2026, 1, 6), 10)
+                setup = Setup(side, None, 11_000, 9_000, price(10_025), price(9_900), price(10_500))
+                signal = Signal(setup, opening, 9_998, 10_002, 10_000)
+                replay.make_order(signal)
+                replay.execute(bar(opening, 10_012, 10_145, 9_998, 10_080), None)
+                # +80 ticks is below the 100-tick trigger: no protection yet.
+                self.assertIsNone(replay.position.protection_stop)
+                replay.execute(bar(opening + MINUTE, 10_080, 10_160, 10_001, 10_125), None)
+                stop = replay.position.protection_stop
+                self.assertGreater(side * (stop - 10_000), 0)
+                # A later structural stop beyond entry must still be able to tighten.
+                replay.execute(bar(opening + 2 * MINUTE, 10_125, 10_135, price(stop), 10_065), None)
+                self.assertIsNone(replay.position)
+                self.assertEqual(replay.trades[0]["exit_reason"], "stop")
+                self.assertGreaterEqual(replay.trades[0]["net_pnl_usdt"], 0)
+
     def test_monthly_targets_require_both_thresholds_in_the_same_complete_month(self):
         def month(openings, rate, *, full=True):
             return {"full_month": full, "openings": openings,

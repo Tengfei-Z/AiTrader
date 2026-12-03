@@ -4,7 +4,7 @@ from collections import Counter, deque
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta
-from decimal import Decimal
+from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
 from math import ceil
 from statistics import mean
 from typing import Literal
@@ -129,6 +129,8 @@ class SilverBulletRules:
     smt_mode: Literal["required", "veto"] | None = None
     midpoint_entry: bool = False
     minimum_entry_net_r: Decimal | None = None
+    # 信号收盘浮盈达到初始净风险的该倍数后，把止损移到计入手续费的保本位。
+    protect_entry_at_net_r: Decimal | None = None
     # 限定止盈流动性来源；None 表示不过滤。外部日线级流动性对应官方 ICT 的 draw on liquidity。
     draw_sources: tuple[str, ...] | None = None
     liquidity_ladder: bool = False
@@ -287,6 +289,10 @@ class SilverBulletRules:
             or any(source not in KNOWN_DRAW_SOURCES for source in self.draw_sources)
         ):
             raise ValueError("Draw sources must be known, distinct and nonempty")
+        if self.protect_entry_at_net_r is not None and (
+            not self.protect_entry_at_net_r.is_finite() or self.protect_entry_at_net_r <= 0
+        ):
+            raise ValueError("The break-even protection trigger must be a finite positive R")
 
     @property
     def flat_at_ny_close(self) -> bool:
@@ -1093,6 +1099,7 @@ class SilverBulletReplay(Replay):
                  silver_rules: SilverBulletRules = LIQUIDITY_DRAW_RULES, *,
                  cross_margin: CrossMarginSizing | None = None, reference: Reference | None = None) -> None:
         self.silver_rules = silver_rules
+        self.protect_r = silver_rules.protect_entry_at_net_r
         self.first_take_pct = silver_rules.first_take_pct
         self.adjust_first_take_for_entry = silver_rules.adjust_first_take_for_entry
         self.unsplit_uses_second_target = silver_rules.unsplit_uses_second_target
@@ -1246,6 +1253,26 @@ class SilverBulletReplay(Replay):
                 self.fvg_failure_streak = 0
             if self.position is not None and not self.silver_rules.fvg_failure_on_signal:
                 self.check_fvg_failure(self.position, bar, MINUTE)
+        if self.protect_r is not None and self.position is not None:
+            self.protect_position(bar, self.protect_r)
+
+    def protect_position(self, bar: Bar, trigger_r: Decimal) -> None:
+        position = self.position
+        assert position is not None
+        signal = position.order.signal
+        side, entry = signal.setup.side, signal.entry
+        stop = position.stop
+        if side * (bar.close - entry) < trigger_r * abs(entry - signal.setup.stop):
+            return
+        direction = ROUND_CEILING if side == LONG else ROUND_FLOOR
+        maker, taker = self.costs.maker_bps / BASIS_POINTS, self.costs.taker_bps / BASIS_POINTS
+        slip = self.costs.stop_slippage_bps / BASIS_POINTS
+        fill = (entry * (1 + side * maker) / (1 - side * taker)).to_integral_value(rounding=direction)
+        breakeven = int((fill / (1 - side * slip)).to_integral_value(rounding=direction))
+        if side * (breakeven - stop) > 0:
+            position.protection_stop = breakeven
+            self.record("stop_moved", bar.ts + MINUTE, side, "protect_entry",
+                        {"signal_ms": signal.confirmed, "stop_ticks": breakeven, "close_ticks": bar.close})
 
     def close(self, time: int, reason: str, ticks: int) -> None:
         super().close(time, reason, ticks)
