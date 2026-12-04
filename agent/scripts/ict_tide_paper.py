@@ -124,7 +124,7 @@ class TideMirror:
         if self.place_orders and self.sl_algo_id:
             body = [{"instId": INST_ID, "algoId": self.sl_algo_id}]
             try:
-                await self.okx._request("POST", "/api/v5/trade/cancel-algo-order", body=body)  # noqa: SLF001
+                await self.okx._request("POST", "/api/v5/trade/cancel-algos", body=body)  # noqa: SLF001
             except Exception as error:  # noqa: BLE001
                 self.record({"mirror": "cancel_sl_failed", "error": str(error)})
         self.sl_algo_id = None
