@@ -121,6 +121,8 @@ class SilverBulletRules:
     monthly_cut_leverage: Decimal = Decimal(1)
     monthly_win_trigger: Decimal | None = None
     monthly_win_leverage: Decimal | None = None
+    # 触发月度亏损熔断后，当月剩余时间不再开新仓（持仓照常按结构管理）。
+    monthly_halt_after_loss_cut: bool = False
     fvg_stop: FVGStopRules | None = None
     liquidity_draw: bool = False
     sweep_lookback_bars: int = 0
@@ -307,8 +309,7 @@ class SilverBulletRules:
             raise ValueError("The monthly win trigger requires a monthly loss cut")
         for name, value in (("monthly cut leverage", self.monthly_cut_leverage),
                             ("monthly win leverage", self.monthly_win_leverage)):
-            if (self.monthly_loss_cut is not None
-                    and (not value.is_finite() or not 1 <= value <= 100)):
+            if value is not None and (not value.is_finite() or not 1 <= value <= 100):
                 raise ValueError(f"The {name} must be between 1 and 100")
         if (self.monthly_win_trigger is not None) != (self.monthly_win_leverage is not None):
             raise ValueError("The monthly win trigger and leverage must be set together")
@@ -1198,6 +1199,7 @@ class SilverBulletReplay(Replay):
         self.month_openings = 0
         self.month_target_locked = False
         self.month_leverage_state = None
+        self.month_halted = False
 
     def scheduled_leverage(self) -> Decimal | None:
         """Month-to-date equity schedule for the cross-margin leverage (1-100x allowed)."""
@@ -1612,7 +1614,16 @@ class SilverBulletReplay(Replay):
             self.window_fills.clear()
         quota = day - self.first_day + 1
         quota_applies = self.silver_rules.accrue_daily_quota and not self.silver_rules.liquidity_draw
-        eligible = (enabled and not self.month_target_locked and not self.signal_busy_at_open
+        if (self.silver_rules.monthly_loss_cut is not None
+                and self.silver_rules.monthly_halt_after_loss_cut and not self.month_halted):
+            opening = self.month_equity.get(self.risk_month_start)
+            if opening and opening > 0 and self.cash - opening <= -opening * self.silver_rules.monthly_loss_cut:
+                self.month_halted = True
+                self.record("month_halted", signal_bar.ts + self.signal_bars.duration, None,
+                            "loss_cut", {"month_start_ms": self.risk_month_start,
+                                         "opening_equity_usdt": opening, "cash_usdt": self.cash})
+        eligible = (enabled and not self.month_target_locked and not self.month_halted
+                    and not self.signal_busy_at_open
                     and self.order is None and self.position is None
                     and (not quota_applies or self.counts["entry.filled"] < quota)
                     and self.window_fills.total() < self.silver_rules.daily_cap)

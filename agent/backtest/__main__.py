@@ -1098,6 +1098,8 @@ def main() -> None:
                         help="Re-leverage the remaining orders of a UTC month once closed equity rises this fraction above the month's opening equity")
     parser.add_argument("--silver-bullet-monthly-win-leverage", type=Decimal,
                         help="Cross leverage used after the monthly win trigger")
+    parser.add_argument("--silver-bullet-monthly-halt", action="store_true",
+                        help="Stop opening new orders for the rest of the UTC month once the monthly loss cut triggers")
     parser.add_argument("--silver-bullet-fvg-stop-switch-bps", type=int,
                         help="Switch from the hourly stop to the FVG stop at this baseline distance, or always with 0")
     parser.add_argument("--silver-bullet-fvg-stop-min-bps", type=int,
@@ -1307,18 +1309,26 @@ def main() -> None:
         args.silver_bullet_monthly_loss_cut, args.silver_bullet_monthly_cut_leverage,
         args.silver_bullet_monthly_win_trigger, args.silver_bullet_monthly_win_leverage,
     )
-    if any(value is not None for value in schedule_args):
+    if any(value is not None for value in schedule_args) or args.silver_bullet_monthly_halt:
         if not args.silver_bullet or args.cross_leverage is None:
             parser.error("Monthly leverage schedule options require --silver-bullet with cross margin")
         try:
             silver_rules = replace(
                 silver_rules,
-                monthly_loss_cut=args.silver_bullet_monthly_loss_cut,
+                monthly_loss_cut=(args.silver_bullet_monthly_loss_cut
+                                  if args.silver_bullet_monthly_loss_cut is not None
+                                  else silver_rules.monthly_loss_cut),
                 monthly_cut_leverage=(args.silver_bullet_monthly_cut_leverage
                                       if args.silver_bullet_monthly_cut_leverage is not None
-                                      else Decimal(1)),
-                monthly_win_trigger=args.silver_bullet_monthly_win_trigger,
-                monthly_win_leverage=args.silver_bullet_monthly_win_leverage,
+                                      else silver_rules.monthly_cut_leverage),
+                monthly_win_trigger=(args.silver_bullet_monthly_win_trigger
+                                     if args.silver_bullet_monthly_win_trigger is not None
+                                     else silver_rules.monthly_win_trigger),
+                monthly_win_leverage=(args.silver_bullet_monthly_win_leverage
+                                      if args.silver_bullet_monthly_win_leverage is not None
+                                      else silver_rules.monthly_win_leverage),
+                monthly_halt_after_loss_cut=(args.silver_bullet_monthly_halt
+                                             or silver_rules.monthly_halt_after_loss_cut),
             )
         except ValueError as exc:
             parser.error(str(exc))
