@@ -83,11 +83,13 @@ def ticks_to_price(ticks: int, tick_sz: Decimal) -> str:
 class TideMirror:
     """把 replay 事件镜像到 OKX 模拟盘。"""
 
-    def __init__(self, okx: OKXClient, contract: dict, *, place_orders: bool, pos_mode: str) -> None:
+    def __init__(self, okx: OKXClient, contract: dict, *, place_orders: bool, pos_mode: str,
+                 mirror_start_ts: int) -> None:
         self.okx = okx
         self.contract = contract
         self.place_orders = place_orders
         self.pos_mode = pos_mode  # net_mode / long_short_mode
+        self.mirror_start_ts = mirror_start_ts
         self.tick_sz = Decimal(contract["tickSz"])
         self.pending: int | None = None
         self.demo_order_id: str | None = None
@@ -166,6 +168,11 @@ class TideMirror:
         for index, event in enumerate(replay.events[start_index:], start=start_index):
             kind, reason = event["event"], event["reason"]
             try:
+                # 重启重建产生的历史事件只留痕，不镜像下单（窗口已过，价格已失效）。
+                if event.get("time_ms", 0) and event["time_ms"] < self.mirror_start_ts - 60_000:
+                    self.record({"mirror": "stale_skipped", "event": kind, "reason": reason,
+                                 "event_time": event.get("time_ms")})
+                    continue
                 await self._handle_event(replay, index, event, kind, reason)
             except Exception as error:  # noqa: BLE001 -- 单个事件镜像失败不中断实测
                 self.record({"mirror": "event_failed", "event": kind, "reason": reason,
@@ -267,6 +274,7 @@ async def main() -> None:
     print(f"OKX simulated={settings.okx_use_simulated} orders={'OFF(试运行)' if args.no_orders else 'ON'}",
           flush=True)
     okx = OKXClient()
+    mirror_start_ts = utc_ms()
     pos_mode = "net_mode"
     if not args.no_orders:
         try:
@@ -274,7 +282,8 @@ async def main() -> None:
             pos_mode = (config.get("data") or [{}])[0].get("posMode", "net_mode")
         except Exception as error:  # noqa: BLE001
             print(f"警告：无法读取账户模式（{error}），按净持仓处理", flush=True)
-    mirror = TideMirror(okx, contract, place_orders=not args.no_orders, pos_mode=pos_mode)
+    mirror = TideMirror(okx, contract, place_orders=not args.no_orders, pos_mode=pos_mode,
+                        mirror_start_ts=mirror_start_ts)
     if not args.no_orders:
         try:
             await okx.set_leverage(lever=str(args.leverage), mgn_mode="cross", inst_id=INST_ID)
@@ -285,31 +294,37 @@ async def main() -> None:
 
     # 主循环：每轮拉取「预热窗（首轮）或自上次进度（后续）」的已确认分钟线，
     # 处理、镜像、持久化。重启时总是重建 21 天结构，仅对超出 last_bar_ms 的分钟启用。
+    # 网络异常不终止 runner（下一轮重试）；启动前发生的历史事件不镜像下单。
+    mirror_start_ts = utc_ms()
     poll_begin = warmup_begin if last_ts is None else last_ts + MINUTE
     while True:
-        async with httpx.AsyncClient(base_url=BASE_URL, timeout=20,
-                                     headers={"User-Agent": "Mozilla/5.0"}) as public:
-            rows = await fetch_confirmed_candles(public, poll_begin)
-        if rows:
-            bars = [bar_from_row(row, tick) for row in rows]
-            new_bar = last_ts is None or bars[-1].ts > last_ts
-            if new_bar:
-                first_day = bars[0].ts // 86_400_000 * 86_400_000
-                if replay.month_equity.get(first_day) is None:
-                    replay.begin_risk_month(first_day)
-                    replay.month_equity[first_day] = args.paper_equity
-                enabled_from = last_ts if last_ts is not None else bars[-1].ts
-                start_index = len(replay.events)
-                run_replay(replay, bars, enabled_from=enabled_from)
-                await mirror.handle_events(replay, start_index)
-                last_ts = bars[-1].ts
-                equity = replay.equity_at_close(bars[-1].close)
-                STATE_PATH.write_text(json.dumps({"last_bar_ms": last_ts, "equity": str(equity)},
-                                                 default=str))
-                print(f"[{datetime.now(tz=UTC).isoformat()}] +{len(bars)} 分钟  权益 {equity}  "
-                      f"持仓 {'OPEN' if replay.position else 'flat'}  "
-                      f"挂单 {'PENDING' if replay.order else '-'}", flush=True)
-        poll_begin = (last_ts + MINUTE) if last_ts is not None else warmup_begin
+        try:
+            async with httpx.AsyncClient(base_url=BASE_URL, timeout=20,
+                                         headers={"User-Agent": "Mozilla/5.0"}) as public:
+                rows = await fetch_confirmed_candles(public, poll_begin)
+            if rows:
+                bars = [bar_from_row(row, tick) for row in rows]
+                new_bar = last_ts is None or bars[-1].ts > last_ts
+                if new_bar:
+                    first_day = bars[0].ts // 86_400_000 * 86_400_000
+                    if replay.month_equity.get(first_day) is None:
+                        replay.begin_risk_month(first_day)
+                        replay.month_equity[first_day] = args.paper_equity
+                    enabled_from = last_ts if last_ts is not None else bars[-1].ts
+                    start_index = len(replay.events)
+                    run_replay(replay, bars, enabled_from=enabled_from)
+                    await mirror.handle_events(replay, start_index)
+                    last_ts = bars[-1].ts
+                    equity = replay.equity_at_close(bars[-1].close)
+                    STATE_PATH.write_text(json.dumps({"last_bar_ms": last_ts, "equity": str(equity)},
+                                                     default=str))
+                    print(f"[{datetime.now(tz=UTC).isoformat()}] +{len(bars)} 分钟  权益 {equity}  "
+                          f"持仓 {'OPEN' if replay.position else 'flat'}  "
+                          f"挂单 {'PENDING' if replay.order else '-'}", flush=True)
+            poll_begin = (last_ts + MINUTE) if last_ts is not None else warmup_begin
+        except (httpx.HTTPError, OSError) as error:
+            print(f"[{datetime.now(tz=UTC).isoformat()}] 网络异常，下轮重试: {error}", flush=True)
+            poll_begin = (last_ts + MINUTE) if last_ts is not None else warmup_begin
         await asyncio.sleep(args.poll_seconds)
 
 
