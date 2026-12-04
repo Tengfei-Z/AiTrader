@@ -346,25 +346,29 @@ python -m agent.backtest.smt --start 2023-11-14 --end 2026-12-01 --out log/ict-s
 
 ### 与 ICT Tide 的差异
 
-| 层 | ict-tide | neon-star |
+| 层 | ict-tide（熔断新规格） | 潮闸（neon-star） |
 | --- | --- | --- |
-| 杠杆调度 | −10%→1X，+20%→**20X** | −10%→1X，**+15%→30X** |
+| 杠杆调度 | −10%→1X+熔断，+20%→**20X** | −10%→1X+熔断，**+15%→30X** |
 | 月内峰值回撤降档 | 无 | 月 PnL 峰值破 +15% 后，自峰值**回吐 50%→1X**，PnL 创当月新高前保持 1X |
 | 账户级回撤降档 | 无 | 平仓权益较全区间峰值**回撤 45%→1X**，回升到峰值 75% 以上恢复（跨月持续） |
+| 月度熔断 | 有（loss_cut 后当月停开新仓） | 有（同一机制） |
 | 月度锁定 | 硬编码 30% | 可配置（`--silver-bullet-monthly-lock-trigger`），默认仍 30% |
 
-### 验收结果（OKX BTC-USDT-SWAP，2023-12→2026-11，连续复利，2/5bps）
+### 验收结果（OKX BTC-USDT-SWAP，2023-11-28→2026-12-04，连续复利，2/5bps）
 
-| 指标 | ict-tide | **neon-star** |
+与已并入月度亏损熔断（`monthly_halt_after_loss_cut`）的最新 ict-tide 规格对比：
+
+| 指标 | ict-tide（熔断新规格） | **潮闸（neon-star）** |
 | --- | ---: | ---: |
-| 平均月收益（算术） | +39.0% | **+69.5%** |
-| 几何月均 | +6.9% | **+9.3%** |
-| 月收益中位数 | −17.1% | **+0.1%** |
-| 最差月 | −23.3% | **−20.8%** |
-| 最大回撤（分钟收盘） | 94.7% | **58.2%** |
-| 连续复利净收益 | +597% | **+2,161%** |
-| 高费（4/8bps）复利 | −95.7% | **+803.1%** |
-| 强平核验 | 1 分钟复核安全 | 4H 疑似全部 1 分钟复核安全（最差盈余 +2.29% 名义） |
+| 三年复利（10k 起） | +1,401%（→150,053） | **+2,222%（→232,202）** |
+| 平均月收益（算术） | +38.7% | **+68.1%** |
+| 几何月均 | — | **+9.4%** |
+| 月收益中位数 | −12.3% | **+0.6%** |
+| 最差月 | −25.4% | **−16.3%** |
+| 最大回撤（分钟收盘） | 94.5% | **54.8%** |
+| 高费（4/8bps）复利 | −93% | **+976%** |
+| 平均月开仓 | 13.5（熔断月停止） | 38.3 |
+| 强平核验 | 1 分钟复核安全（+3.35%） | 1 分钟复核安全（+2.29%） |
 
 ### 为什么 win 档杠杆停在 30X
 
@@ -389,9 +393,9 @@ agent/.venv/bin/python -m agent.backtest \
   --split 2026-01-01 --silver-bullet --silver-bullet-profile neon-star \
   --position-tiers log/okx-cross-tiers.json \
   --mark-4h log/okx-mark-4h.json \
-  --initial-equity 10000 --out log/neon-star-acceptance
+  --initial-equity 10000 --out log/tidegate-final2
 # 1 分钟强平复核（对 4H 疑似信号逐分钟验证）：
-agent/.venv/bin/python log/verify_1m.py log/neon-star-acceptance full
+agent/.venv/bin/python log/verify_1m.py log/tidegate-final2 full
 ```
 
 ## ICT Tide（潮汐）· 已封装的正式策略

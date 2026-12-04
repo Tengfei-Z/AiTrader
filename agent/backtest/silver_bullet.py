@@ -441,6 +441,10 @@ NEON_STAR_RULES = replace(
     monthly_giveback=Decimal("0.5"),
     equity_dd_cut=Decimal("0.45"),
     equity_dd_rearm=Decimal("0.75"),
+    # 月度亏损熔断（与 ICT Tide 规格对齐）：触发 loss_cut 后当月不再开新仓。
+    # 相比 1X 继续交易，截断了熔断月的持续失血：最差月 −20.8%→−16.3%，
+    # 回撤 58.2%→54.8%，高费复利 +742%→+976%（2026-12-04 数据）。
+    monthly_halt_after_loss_cut=True,
 )
 SWEEP_DRAW_RULES = replace(LIQUIDITY_DRAW_RULES, sweep_lookback_bars=12)
 SESSION_FVG_RULES = replace(
