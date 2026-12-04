@@ -28,7 +28,7 @@ from .silver_bullet import (
     MONTHLY_RETENTION_RULES, KNOWN_DRAW_SOURCES, SESSION_FVG_RULES,
     STRUCTURAL_STOP_10X_LEVERAGE, STRUCTURAL_STOP_10X_PROFILE, STRUCTURAL_STOP_10X_RULES, STRUCTURAL_STOP_RULES,
     ICT_TIDE_PROFILE, ICT_TIDE_RULES,
-    NEON_STAR_PROFILE, NEON_STAR_RULES,
+    NEON_STAR_GUARDED_PROFILE, NEON_STAR_GUARDED_RULES, NEON_STAR_PROFILE, NEON_STAR_RULES,
     SWEEP_DRAW_RULES, SilverBulletReplay, SilverBulletRules, monthly_targets,
 )
 
@@ -74,6 +74,7 @@ SILVER_BULLET_PROFILES = {
     STRUCTURAL_STOP_10X_PROFILE: STRUCTURAL_STOP_10X_RULES,
     ICT_TIDE_PROFILE: ICT_TIDE_RULES,
     NEON_STAR_PROFILE: NEON_STAR_RULES,
+    NEON_STAR_GUARDED_PROFILE: NEON_STAR_GUARDED_RULES,
     "retention": MONTHLY_RETENTION_RULES,
     "growth": MONTHLY_GROWTH_RULES,
     "monthly": MONTHLY_PROTECTION_RULES,
@@ -1112,6 +1113,10 @@ def main() -> None:
                         help="De-leverage all new orders to the cut leverage once closed equity falls this fraction below its all-time peak (spans months)")
     parser.add_argument("--silver-bullet-equity-dd-rearm", type=Decimal,
                         help="Release the account drawdown cut once closed equity recovers to this fraction of its all-time peak (default 0.8)")
+    parser.add_argument("--silver-bullet-monthly-win-loss-rearm", action="store_true",
+                        help="After a win-leverage trade closes at a net loss, stop re-levering for the rest of the UTC month (re-arms next month)")
+    parser.add_argument("--silver-bullet-monthly-win-rearm-on-high", action="store_true",
+                        help="With the win-loss rearm, restore the win tier as soon as month-to-date PnL makes a new high at base leverage")
     parser.add_argument("--silver-bullet-monthly-profit-trigger", type=Decimal,
                         help="Activate the monthly profit retention risk budget once month-to-date PnL passes this fraction of the opening equity")
     parser.add_argument("--silver-bullet-monthly-retained-gain", type=Decimal,
@@ -1137,7 +1142,8 @@ def main() -> None:
                         help="Require at least this estimated net reward-to-risk ratio for a Mentorship order")
     args = parser.parse_args()
     silver_rules = SILVER_BULLET_PROFILES[args.silver_bullet_profile]
-    if args.silver_bullet_profile in (STRUCTURAL_STOP_10X_PROFILE, ICT_TIDE_PROFILE, NEON_STAR_PROFILE):
+    if args.silver_bullet_profile in (STRUCTURAL_STOP_10X_PROFILE, ICT_TIDE_PROFILE,
+                                     NEON_STAR_PROFILE, NEON_STAR_GUARDED_PROFILE):
         if not args.silver_bullet or args.position_tiers is None:
             parser.error(f"{args.silver_bullet_profile} requires --silver-bullet and --position-tiers")
         leverage = args.cross_leverage
@@ -1332,7 +1338,8 @@ def main() -> None:
         args.silver_bullet_monthly_retained_gain,
         args.silver_bullet_monthly_buffer_risk,
     )
-    if any(value is not None for value in schedule_args) or args.silver_bullet_monthly_halt:
+    if any(value is not None for value in schedule_args) or args.silver_bullet_monthly_halt \
+            or args.silver_bullet_monthly_win_loss_rearm:
         if not args.silver_bullet or args.cross_leverage is None:
             parser.error("Monthly leverage schedule options require --silver-bullet with cross margin")
         try:
@@ -1352,6 +1359,10 @@ def main() -> None:
                     ("monthly_buffer_risk", args.silver_bullet_monthly_buffer_risk),
                 ) if value is not None
             }
+            if args.silver_bullet_monthly_win_loss_rearm:
+                schedule_kwargs["monthly_win_loss_rearm"] = True
+            if args.silver_bullet_monthly_win_rearm_on_high:
+                schedule_kwargs["monthly_win_rearm_on_high"] = True
             if "monthly_cut_leverage" in schedule_kwargs and "monthly_loss_cut" not in schedule_kwargs:
                 schedule_kwargs["monthly_loss_cut"] = silver_rules.monthly_loss_cut
             silver_rules = replace(silver_rules, **schedule_kwargs)

@@ -137,6 +137,13 @@ class SilverBulletRules:
     # 用于约束最大回撤。None 表示不启用。
     equity_dd_cut: Decimal | None = None
     equity_dd_rearm: Decimal = Decimal("0.8")
+    # 满帆一击：当月以 win 杠杆开的仓一旦净亏损平仓，当月剩余时间不再升帆（下月重新武装）。
+    # 截断 win 段内连续 30X 止损对峰值回吐闸门的瞬时穿透——2024-01 怪物月内
+    # 峰值 102,221 → 谷底 46,156（−54.85%）即两笔连续 30X 止损所致。
+    monthly_win_loss_rearm: bool = False
+    # 创新高重新升帆：与满帆一击联用——解除 disarm 不必等到下个月，
+    # 当月 PnL 创出新高（在基座杠杆上修复亏损）后立即恢复 win 档。
+    monthly_win_rearm_on_high: bool = False
     fvg_stop: FVGStopRules | None = None
     liquidity_draw: bool = False
     sweep_lookback_bars: int = 0
@@ -349,6 +356,10 @@ class SilverBulletRules:
             not self.monthly_giveback.is_finite() or not 0 < self.monthly_giveback < 1
         ):
             raise ValueError("The monthly giveback must be a finite fraction strictly between 0 and 1")
+        if self.monthly_win_loss_rearm and self.monthly_win_trigger is None:
+            raise ValueError("The monthly win-loss rearm requires a monthly win trigger")
+        if self.monthly_win_rearm_on_high and not self.monthly_win_loss_rearm:
+            raise ValueError("The rearm-on-new-high mode requires the monthly win-loss rearm")
 
     @property
     def flat_at_ny_close(self) -> bool:
@@ -445,6 +456,23 @@ NEON_STAR_RULES = replace(
     # 相比 1X 继续交易，截断了熔断月的持续失血：最差月 −20.8%→−16.3%，
     # 回撤 58.2%→54.8%，高费复利 +742%→+976%（2026-12-04 数据）。
     monthly_halt_after_loss_cut=True,
+)
+# Neon Star Guarded（潮闸·守）：潮闸 + 满帆一击 + 深熔断 + 紧账户闸门。
+# 在潮闸的三层防御之上新增第四层——满帆一击（monthly_win_loss_rearm）：当月 win 杠杆的仓
+# 净亏损平仓后当月不再升帆，截断连续 30X 止损对峰值回吐闸门的瞬时穿透
+# （2024-01 怪物月内峰值 102,221 → 谷底 46,156（−54.85%）即两笔连续 30X 止损所致——
+# 回撤峰谷逐分钟定位见 log/neon_dd_locate.py）。同时把月度熔断线加深到 −7%、
+# 账户闸门提前到 −35%（恢复线 85%）。
+# 2023-12→2026-11 连续复利验收：平均月收益 +23.1%，最差月 −12.3%，
+# 最大回撤 46.8%（≤50%），连续复利 +1,150.2%。代价：平均月收益从 +68.1% 降至 +23.1%
+# ——回撤闸门截断爆炸月中段的 30X 连续盈亏骑乘（avg/dd 前沿的实测代价）。
+NEON_STAR_GUARDED_PROFILE = "neon-star-guarded"
+NEON_STAR_GUARDED_RULES = replace(
+    NEON_STAR_RULES,
+    monthly_loss_cut=Decimal("0.07"),
+    monthly_win_loss_rearm=True,
+    equity_dd_cut=Decimal("0.35"),
+    equity_dd_rearm=Decimal("0.85"),
 )
 SWEEP_DRAW_RULES = replace(LIQUIDITY_DRAW_RULES, sweep_lookback_bars=12)
 SESSION_FVG_RULES = replace(
@@ -1267,6 +1295,9 @@ class SilverBulletReplay(Replay):
         self.month_leverage_state = None
         self.month_halted = False
         self.month_giveback_tripped = False
+        self.month_win_disarmed = False
+        self.pending_order_win_leveraged = False
+        self.position_win_leveraged = False
 
     def scheduled_leverage(self) -> Decimal | None:
         """Month-to-date equity schedule for the cross-margin leverage (1-100x allowed)."""
@@ -1281,6 +1312,10 @@ class SilverBulletReplay(Replay):
         pnl = self.cash - opening
         new_high = pnl > self.month_peak_pnl
         self.month_peak_pnl = max(self.month_peak_pnl, pnl)
+        # 创新高重新升帆：亏损解除 disarm 后在基座杠杆修复至 PnL 新高，恢复 win 档。
+        if (self.month_win_disarmed and self.silver_rules.monthly_win_rearm_on_high
+                and new_high):
+            self.month_win_disarmed = False
         # 账户级回撤降档：跨月持续，优先于月度调度。
         if rules.equity_dd_cut is not None:
             self.run_peak_equity = (self.cash if self.run_peak_equity is None
@@ -1306,9 +1341,24 @@ class SilverBulletReplay(Replay):
                     return rules.monthly_cut_leverage
             self.month_giveback_tripped = False
         if (rules.monthly_win_trigger is not None and rules.monthly_win_leverage is not None
+                and not self.month_win_disarmed
                 and pnl_fraction >= rules.monthly_win_trigger):
             return rules.monthly_win_leverage
         return None
+
+    def settle_win_leverage_rearm(self, trade: dict | None) -> None:
+        """满帆一击：win 杠杆的仓净亏损平仓后，当月剩余时间不再升帆。"""
+        if (self.silver_rules.monthly_win_loss_rearm and trade is not None
+                and self.position_win_leveraged
+                and trade.get("net_pnl_usdt") is not None and trade["net_pnl_usdt"] < 0
+                and not self.month_win_disarmed):
+            self.month_win_disarmed = True
+            self.record("win_leverage_disarmed", trade.get("exit_ms", 0), trade.get("side"),
+                        "win_loss_rearm", {
+                            "signal_ms": trade.get("signal_ms"), "net_pnl_usdt": trade["net_pnl_usdt"],
+                            "exit_reason": trade.get("exit_reason"),
+                        })
+        self.position_win_leveraged = False
 
     def apply_leverage_schedule(self) -> CrossMarginSizing | None:
         leverage = self.scheduled_leverage()
@@ -1338,6 +1388,11 @@ class SilverBulletReplay(Replay):
     def size_order(self, entry: Decimal, entry_fee: Decimal,
                    risk_per_contract: Decimal) -> tuple[Decimal, str | None, dict]:
         margin = self.apply_leverage_schedule()
+        effective = margin if margin is not None else self.cross_margin
+        self.pending_order_win_leveraged = (
+            self.silver_rules.monthly_win_leverage is not None
+            and effective.leverage == self.silver_rules.monthly_win_leverage
+        )
         if margin is None:
             return super().size_order(entry, entry_fee, risk_per_contract)
         original = self.cross_margin
@@ -1426,6 +1481,7 @@ class SilverBulletReplay(Replay):
         )
         if order is not None and self.counts["entry.filled"] > count:
             self.month_openings += 1
+            self.position_win_leveraged = self.pending_order_win_leveraged
             if details:
                 if self.fill_day != bar.ts // DAY:
                     self.fill_day = bar.ts // DAY
@@ -1434,6 +1490,9 @@ class SilverBulletReplay(Replay):
                 self.window_fills[window] += 1
                 if self.position is not None:
                     self.window_exits.pop(window, None)
+        if (self.silver_rules.monthly_win_loss_rearm and self.position_win_leveraged
+                and self.position is None):
+            self.settle_win_leverage_rearm(self.trades[-1] if self.trades else None)
         if self.silver_rules.fvg_failure_closes:
             if self.position is not position:
                 self.fvg_failure_streak = 0

@@ -919,6 +919,50 @@ class SilverBulletTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             replace(SilverBulletRules(), monthly_giveback=Decimal("0.30"))
 
+    def test_monthly_win_loss_rearm_disables_the_win_leverage_after_a_loss(self):
+        unit = Decimal(1)
+        contract = Contract(unit, unit, unit, Decimal("0.01"))
+        tiers = [{"instFamily": "BTC-USDT", "maxSz": "340000", "maxLever": "100", "imr": "0.01"}]
+        margin = CrossMarginSizing.from_position_tiers(Decimal(10), tiers)
+        rules = replace(SilverBulletRules(), monthly_loss_cut=Decimal("0.10"),
+                        monthly_win_trigger=Decimal("0.20"), monthly_win_leverage=Decimal(20),
+                        monthly_win_loss_rearm=True)
+        replay = SilverBulletReplay(contract, Costs(), Decimal(10_000), rules, cross_margin=margin)
+        start = int(datetime(2026, 3, 1, tzinfo=UTC).timestamp()) * 1000
+        replay.begin_risk_month(start)
+        replay.month_equity[start] = Decimal(10_000)
+        # Above the win trigger: 20x.
+        replay.cash = Decimal(12_500)
+        self.assertEqual(replay.scheduled_leverage(), Decimal(20))
+        # A win-leverage trade that closes at a net loss disarms the month.
+        replay.position_win_leveraged = True
+        replay.settle_win_leverage_rearm({"net_pnl_usdt": Decimal("-1800"), "side": "long",
+                                          "signal_ms": start, "exit_reason": "stop",
+                                          "entry_window": "new_york_am", "exit_ms": start + MINUTE})
+        self.assertTrue(replay.month_win_disarmed)
+        event, = (event for event in replay.events if event["event"] == "win_leverage_disarmed")
+        self.assertEqual(event["net_pnl_usdt"], Decimal("-1800"))
+        # Still above the win trigger, but disarmed: base leverage for the rest of the month.
+        self.assertIsNone(replay.scheduled_leverage())
+        # A new month re-arms the win tier.
+        next_month = int(datetime(2026, 4, 1, tzinfo=UTC).timestamp()) * 1000
+        replay.mark_month_end(next_month, 100_000)
+        replay.month_equity[next_month] = Decimal(10_000)
+        self.assertFalse(replay.month_win_disarmed)
+        replay.cash = Decimal(12_500)
+        self.assertEqual(replay.scheduled_leverage(), Decimal(20))
+        # A winning win-leverage trade does not disarm.
+        replay.position_win_leveraged = True
+        replay.settle_win_leverage_rearm({"net_pnl_usdt": Decimal("3500"), "side": "long",
+                                          "signal_ms": next_month, "exit_reason": "target",
+                                          "entry_window": "new_york_am", "exit_ms": next_month + MINUTE})
+        self.assertFalse(replay.month_win_disarmed)
+        self.assertEqual(replay.counts["win_leverage_disarmed.win_loss_rearm"], 1)
+        with self.assertRaises(ValueError):
+            replace(SilverBulletRules(), monthly_win_loss_rearm=True)
+        with self.assertRaises(ValueError):
+            replace(SilverBulletRules(), monthly_win_loss_rearm=True, monthly_win_rearm_on_high=True)
+
     def test_equity_drawdown_cut_spans_months_until_rearm(self):
         unit = Decimal(1)
         contract = Contract(unit, unit, unit, Decimal("0.01"))
