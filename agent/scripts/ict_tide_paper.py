@@ -83,10 +83,11 @@ def ticks_to_price(ticks: int, tick_sz: Decimal) -> str:
 class TideMirror:
     """把 replay 事件镜像到 OKX 模拟盘。"""
 
-    def __init__(self, okx: OKXClient, contract: dict, *, place_orders: bool) -> None:
+    def __init__(self, okx: OKXClient, contract: dict, *, place_orders: bool, pos_mode: str) -> None:
         self.okx = okx
         self.contract = contract
         self.place_orders = place_orders
+        self.pos_mode = pos_mode  # net_mode / long_short_mode
         self.tick_sz = Decimal(contract["tickSz"])
         self.pending: int | None = None
         self.demo_order_id: str | None = None
@@ -129,23 +130,32 @@ class TideMirror:
         self.sl_algo_id = None
 
     def _pos_side(self, replay: SilverBulletReplay) -> tuple[str, str]:
+        """返回 (side, pos_side|None)：净持仓模式省略 posSide。"""
         side = replay.position.order.signal.setup.side
-        pos_side = "long" if side == 1 else "short"
-        return pos_side, ("sell" if side == 1 else "buy")
+        order_side = "sell" if side == 1 else "buy"
+        if self.pos_mode == "long_short_mode":
+            return order_side, ("long" if side == 1 else "short")
+        return order_side, None
 
     async def _replace_sl(self, replay: SilverBulletReplay) -> None:
         await self._cancel_sl()
         position = replay.position
         if position is None or not self.place_orders:
             return
-        pos_side, side = self._pos_side(replay)
+        side, pos_side = self._pos_side(replay)
         body = [{
-            "instId": INST_ID, "tdMode": "cross", "side": side, "posSide": pos_side,
+            "instId": INST_ID, "tdMode": "cross", "side": side,
             "ordType": "trigger", "sz": str(position.remaining),
             "triggerPx": ticks_to_price(position.stop, self.tick_sz),
             "orderPx": "-1", "reduceOnly": True,
         }]
-        response = await self.okx._request("POST", "/api/v5/trade/order-algo", body=body)  # noqa: SLF001
+        if pos_side:
+            body[0]["posSide"] = pos_side
+        try:
+            response = await self.okx._request("POST", "/api/v5/trade/order-algo", body=body)  # noqa: SLF001
+        except Exception as error:  # noqa: BLE001
+            self.record({"mirror": "sl_failed", "error": str(error)})
+            return
         data = response.get("data") or []
         if response.get("code") == "0" and data and data[0].get("sCode") in ("0", 0):
             self.sl_algo_id = data[0]["algoId"]
@@ -153,51 +163,67 @@ class TideMirror:
                      "algoId": self.sl_algo_id})
 
     async def handle_events(self, replay: SilverBulletReplay, start_index: int) -> None:
-        for event in replay.events[start_index:]:
+        for index, event in enumerate(replay.events[start_index:], start=start_index):
             kind, reason = event["event"], event["reason"]
-            if kind == "fvg" and reason == "order_placed":
-                await self._cancel_order()
-                await self._cancel_sl()
-                self.pending = None
-                contracts = Decimal(event["contracts"])
-                if event.get("first_take_contracts"):
-                    contracts -= Decimal(event["first_take_contracts"])
-                pos_side = "long" if event["side"] == "long" else "short"
-                side = "buy" if pos_side == "long" else "sell"
-                entry_px = ticks_to_price(event["entry_ticks"], self.tick_sz)
-                body = {
-                    "instId": INST_ID, "tdMode": "cross", "side": side,
-                    "posSide": pos_side, "ordType": "post_only",
-                    "sz": str(contracts), "px": entry_px,
-                }
-                self.demo_order_id = await self._place(body)
-                self.pending = event["time_ms"]
-                self.record({"mirror": "entry_order", "signal_ms": event["time_ms"],
-                             "ordId": self.demo_order_id, "px": entry_px, "sz": str(contracts),
-                             "stop_ticks": event["stop_ticks"], "target_ticks": event.get("target_ticks")})
-            elif kind == "order_cancelled" and self.pending == event.get("signal_ms"):
-                await self._cancel_order()
-                self.pending = None
-                self.record({"mirror": "entry_cancelled", "signal_ms": event.get("signal_ms"),
-                             "reason": reason})
-            elif kind == "entry" and reason == "filled":
-                self.pending = None
-                self.demo_order_id = None
-                await self._replace_sl(replay)
-                self.record({"mirror": "entry_filled", "signal_ms": event["signal_ms"]})
-            elif kind == "stop_moved":
-                await self._replace_sl(replay)
-            elif kind == "exit":
-                await self._cancel_sl()
-                self.record({"mirror": "exit", "reason": reason,
-                             "net_pnl_usdt": str(event.get("net_pnl_usdt", ""))})
-            elif kind == "leverage_scaled":
-                self.record({"mirror": "leverage_scaled", "reason": reason,
-                             "leverage": str(event.get("leverage", ""))})
-            elif kind == "position_censored":
-                await self._cancel_order()
-                await self._cancel_sl()
-                self.record({"mirror": "censored", "reason": reason})
+            try:
+                await self._handle_event(replay, index, event, kind, reason)
+            except Exception as error:  # noqa: BLE001 -- 单个事件镜像失败不中断实测
+                self.record({"mirror": "event_failed", "event": kind, "reason": reason,
+                             "error": str(error)})
+
+    def _entry_sides(self, event_side: str) -> tuple[str, str | None]:
+        pos_side = "long" if event_side == "long" else "short"
+        side = "buy" if pos_side == "long" else "sell"
+        if self.pos_mode == "long_short_mode":
+            return side, pos_side
+        return side, None
+
+    async def _handle_event(self, replay: SilverBulletReplay, index: int,
+                            event: dict, kind: str, reason: str) -> None:
+        if kind == "fvg" and reason == "order_placed":
+            await self._cancel_order()
+            await self._cancel_sl()
+            self.pending = None
+            contracts = Decimal(event["contracts"])
+            if event.get("first_take_contracts"):
+                contracts -= Decimal(event["first_take_contracts"])
+            side, pos_side = self._entry_sides(event["side"])
+            entry_px = ticks_to_price(event["entry_ticks"], self.tick_sz)
+            body = {
+                "instId": INST_ID, "tdMode": "cross", "side": side,
+                "ordType": "post_only",
+                "sz": str(contracts), "px": entry_px,
+            }
+            if pos_side:
+                body["posSide"] = pos_side
+            self.demo_order_id = await self._place(body)
+            self.pending = event["time_ms"]
+            self.record({"mirror": "entry_order", "signal_ms": event["time_ms"],
+                         "ordId": self.demo_order_id, "px": entry_px, "sz": str(contracts),
+                         "stop_ticks": event["stop_ticks"], "target_ticks": event.get("target_ticks")})
+        elif kind == "order_cancelled" and self.pending == event.get("signal_ms"):
+            await self._cancel_order()
+            self.pending = None
+            self.record({"mirror": "entry_cancelled", "signal_ms": event.get("signal_ms"),
+                         "reason": reason})
+        elif kind == "entry" and reason == "filled":
+            self.pending = None
+            self.demo_order_id = None
+            await self._replace_sl(replay)
+            self.record({"mirror": "entry_filled", "signal_ms": event["signal_ms"]})
+        elif kind == "stop_moved":
+            await self._replace_sl(replay)
+        elif kind == "exit":
+            await self._cancel_sl()
+            self.record({"mirror": "exit", "reason": reason,
+                         "net_pnl_usdt": str(event.get("net_pnl_usdt", ""))})
+        elif kind == "leverage_scaled":
+            self.record({"mirror": "leverage_scaled", "reason": reason,
+                         "leverage": str(event.get("leverage", ""))})
+        elif kind == "position_censored":
+            await self._cancel_order()
+            await self._cancel_sl()
+            self.record({"mirror": "censored", "reason": reason})
 
 
 def run_replay(replay: SilverBulletReplay, bars: list[Bar], enabled_from: int) -> None:
@@ -241,7 +267,14 @@ async def main() -> None:
     print(f"OKX simulated={settings.okx_use_simulated} orders={'OFF(试运行)' if args.no_orders else 'ON'}",
           flush=True)
     okx = OKXClient()
-    mirror = TideMirror(okx, contract, place_orders=not args.no_orders)
+    pos_mode = "net_mode"
+    if not args.no_orders:
+        try:
+            config = await okx._request("GET", "/api/v5/account/config")  # noqa: SLF001
+            pos_mode = (config.get("data") or [{}])[0].get("posMode", "net_mode")
+        except Exception as error:  # noqa: BLE001
+            print(f"警告：无法读取账户模式（{error}），按净持仓处理", flush=True)
+    mirror = TideMirror(okx, contract, place_orders=not args.no_orders, pos_mode=pos_mode)
     if not args.no_orders:
         try:
             await okx.set_leverage(lever=str(args.leverage), mgn_mode="cross", inst_id=INST_ID)
