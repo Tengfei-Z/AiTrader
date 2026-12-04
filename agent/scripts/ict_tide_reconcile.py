@@ -13,7 +13,7 @@ from decimal import Decimal
 from pathlib import Path
 import sys
 
-from ..core.okx_client import OKXClient
+from agent.core.okx_client import OKXClient
 
 EVENTS = Path("log/ict-tide-paper/events.jsonl")
 INST_ID = "BTC-USDT-SWAP"
@@ -60,7 +60,7 @@ async def main() -> None:
 
     okx = OKXClient()
     history = (await okx._request("GET", "/api/v5/trade/orders-history-archive",  # noqa: SLF001
-                                  params={"instId": INST_ID, "limit": "50"})).get("data") or []
+                                  params={"instType": "SWAP", "instId": INST_ID, "limit": "50"})).get("data") or []
     by_id = {row["ordId"]: row for row in history}
 
     issues = []
