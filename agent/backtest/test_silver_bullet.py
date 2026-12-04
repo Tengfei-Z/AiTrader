@@ -876,6 +876,49 @@ class SilverBulletTests(unittest.TestCase):
         # No tier change leaks into the configured margin.
         self.assertEqual(replay.cross_margin.leverage, Decimal(10))
 
+    def test_monthly_leverage_schedule_de_leverages_on_peak_giveback(self):
+        unit = Decimal(1)
+        contract = Contract(unit, unit, unit, Decimal("0.01"))
+        tiers = [{"instFamily": "BTC-USDT", "maxSz": "340000", "maxLever": "100", "imr": "0.01"}]
+        margin = CrossMarginSizing.from_position_tiers(Decimal(10), tiers)
+        rules = replace(SilverBulletRules(), monthly_loss_cut=Decimal("0.10"),
+                        monthly_win_trigger=Decimal("0.20"), monthly_win_leverage=Decimal(20),
+                        monthly_giveback=Decimal("0.30"))
+        replay = SilverBulletReplay(contract, Costs(), Decimal(10_000), rules, cross_margin=margin)
+        start = int(datetime(2026, 3, 1, tzinfo=UTC).timestamp()) * 1000
+        replay.begin_risk_month(start)
+        replay.month_equity[start] = Decimal(10_000)
+        # Peak of +30% passes the win trigger, then PnL gives back 30% of the peak.
+        replay.cash = Decimal(13_000)
+        self.assertEqual(replay.scheduled_leverage(), Decimal(20))
+        self.assertEqual(replay.month_peak_pnl, Decimal(3_000))
+        replay.cash = Decimal(12_100)  # +21% overall, but -30% from the +30% peak
+        self.assertEqual(replay.scheduled_leverage(), Decimal(1))
+        # A partial recovery below the win trigger stays de-leveraged.
+        replay.cash = Decimal(11_500)
+        self.assertEqual(replay.scheduled_leverage(), Decimal(1))
+        # So does a recovery that passes the trigger but stays below the peak.
+        replay.cash = Decimal(12_800)
+        self.assertEqual(replay.scheduled_leverage(), Decimal(1))
+        # A new PnL high releases the giveback and returns to win leverage.
+        replay.cash = Decimal(13_100)
+        self.assertEqual(replay.scheduled_leverage(), Decimal(20))
+        # A peak below the win trigger never engages the giveback.
+        replay.begin_risk_month(start)
+        replay.month_equity[start] = Decimal(10_000)
+        replay.cash = Decimal(11_500)
+        replay.scheduled_leverage()
+        replay.cash = Decimal(10_400)  # gives back most of a sub-trigger peak
+        self.assertIsNone(replay.scheduled_leverage())
+
+    def test_monthly_giveback_rule_validation(self):
+        with self.assertRaises(ValueError):
+            replace(SilverBulletRules(), monthly_giveback=Decimal(0))
+        with self.assertRaises(ValueError):
+            replace(SilverBulletRules(), monthly_giveback=Decimal(1))
+        with self.assertRaises(ValueError):
+            replace(SilverBulletRules(), monthly_giveback=Decimal("0.30"))
+
     def test_monthly_targets_require_both_thresholds_in_the_same_complete_month(self):
         def month(openings, rate, *, full=True):
             return {"full_month": full, "openings": openings,
@@ -1563,6 +1606,42 @@ class SilverBulletTests(unittest.TestCase):
             self.assertEqual(replay.month_openings, 0)
             self.assertFalse(replay.month_target_locked)
             self.assertTrue(observe.call_args.kwargs["eligible"])
+
+    def test_month_lock_uses_configured_trigger_and_min_openings(self):
+        rules = replace(SilverBulletRules(), signal_minutes=1, lock_monthly_targets=True,
+                        monthly_lock_trigger=Decimal("0.50"), monthly_lock_min_openings=5)
+        replay = self.replay(rules)
+        start = int(datetime(2026, 1, 1, tzinfo=UTC).timestamp()) * 1000
+        replay.begin_risk_month(start)
+        replay.month_equity[start] = Decimal(10_000)
+        setup = Setup(LONG, None, 108_000, 98_000, None, 98_000, 108_000)
+        signal = Signal(setup, self.start + MINUTE, 99_990, 100_010, 100_000)
+
+        # +30% with five openings: below the configured 50% trigger, so no lock.
+        replay.month_openings = 5
+        replay.cash = Decimal(13_000)
+        replay.update_strategy(Bar(self.start, 100_000, 100_100, 99_900, 100_000), True, False)
+        self.assertFalse(replay.month_target_locked)
+
+        # +60% but only four openings: still no lock until the minimum is reached.
+        replay.cash = Decimal(16_000)
+        replay.month_openings = 4
+        replay.update_strategy(Bar(self.start + MINUTE, 100_000, 100_100, 99_900, 100_000), True, False)
+        self.assertFalse(replay.month_target_locked)
+
+        replay.month_openings = 5
+        replay.update_strategy(Bar(self.start + 2 * MINUTE, 100_000, 100_100, 99_900, 100_000), True, False)
+        self.assertTrue(replay.month_target_locked)
+        event, = (event for event in replay.events if event["event"] == "month_locked")
+        self.assertEqual(event["trigger"], Decimal("0.50"))
+
+    def test_month_lock_rule_validation(self):
+        with self.assertRaises(ValueError):
+            replace(SilverBulletRules(), monthly_lock_trigger=Decimal(0))
+        with self.assertRaises(ValueError):
+            replace(SilverBulletRules(), monthly_lock_trigger=Decimal("-0.5"))
+        with self.assertRaises(ValueError):
+            replace(SilverBulletRules(), monthly_lock_min_openings=0)
 
     def test_paper_cutoff_preserves_month_state_and_checks_the_last_close(self):
         rules = replace(SilverBulletRules(), signal_minutes=1, lock_monthly_targets=True)

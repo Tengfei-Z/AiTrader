@@ -28,6 +28,7 @@ from .silver_bullet import (
     MONTHLY_RETENTION_RULES, KNOWN_DRAW_SOURCES, SESSION_FVG_RULES,
     STRUCTURAL_STOP_10X_LEVERAGE, STRUCTURAL_STOP_10X_PROFILE, STRUCTURAL_STOP_10X_RULES, STRUCTURAL_STOP_RULES,
     ICT_TIDE_PROFILE, ICT_TIDE_RULES,
+    NEON_STAR_PROFILE, NEON_STAR_RULES,
     SWEEP_DRAW_RULES, SilverBulletReplay, SilverBulletRules, monthly_targets,
 )
 
@@ -72,6 +73,7 @@ SILVER_BULLET_PROFILES = {
     "structural-stop": STRUCTURAL_STOP_RULES,
     STRUCTURAL_STOP_10X_PROFILE: STRUCTURAL_STOP_10X_RULES,
     ICT_TIDE_PROFILE: ICT_TIDE_RULES,
+    NEON_STAR_PROFILE: NEON_STAR_RULES,
     "retention": MONTHLY_RETENTION_RULES,
     "growth": MONTHLY_GROWTH_RULES,
     "monthly": MONTHLY_PROTECTION_RULES,
@@ -1100,6 +1102,12 @@ def main() -> None:
                         help="Cross leverage used after the monthly win trigger")
     parser.add_argument("--silver-bullet-monthly-halt", action="store_true",
                         help="Stop opening new orders for the rest of the UTC month once the monthly loss cut triggers")
+    parser.add_argument("--silver-bullet-monthly-lock-trigger", type=Decimal,
+                        help="Lock the remaining orders of a UTC month once closed equity rises this fraction above the month's opening equity (default: the 30%% average target line)")
+    parser.add_argument("--silver-bullet-monthly-lock-min-openings", type=int,
+                        help="Minimum month-to-date openings before the monthly lock may engage (default 30)")
+    parser.add_argument("--silver-bullet-monthly-giveback", type=Decimal,
+                        help="De-leverage the remaining orders of a UTC month once closed PnL falls this fraction below its month-to-date peak, after the peak passed the win trigger")
     parser.add_argument("--silver-bullet-fvg-stop-switch-bps", type=int,
                         help="Switch from the hourly stop to the FVG stop at this baseline distance, or always with 0")
     parser.add_argument("--silver-bullet-fvg-stop-min-bps", type=int,
@@ -1119,7 +1127,7 @@ def main() -> None:
                         help="Require at least this estimated net reward-to-risk ratio for a Mentorship order")
     args = parser.parse_args()
     silver_rules = SILVER_BULLET_PROFILES[args.silver_bullet_profile]
-    if args.silver_bullet_profile in (STRUCTURAL_STOP_10X_PROFILE, ICT_TIDE_PROFILE):
+    if args.silver_bullet_profile in (STRUCTURAL_STOP_10X_PROFILE, ICT_TIDE_PROFILE, NEON_STAR_PROFILE):
         if not args.silver_bullet or args.position_tiers is None:
             parser.error(f"{args.silver_bullet_profile} requires --silver-bullet and --position-tiers")
         leverage = args.cross_leverage
@@ -1308,27 +1316,39 @@ def main() -> None:
     schedule_args = (
         args.silver_bullet_monthly_loss_cut, args.silver_bullet_monthly_cut_leverage,
         args.silver_bullet_monthly_win_trigger, args.silver_bullet_monthly_win_leverage,
+        args.silver_bullet_monthly_giveback,
     )
     if any(value is not None for value in schedule_args) or args.silver_bullet_monthly_halt:
         if not args.silver_bullet or args.cross_leverage is None:
             parser.error("Monthly leverage schedule options require --silver-bullet with cross margin")
         try:
+            schedule_kwargs = {
+                name: value for name, value in (
+                    ("monthly_loss_cut", args.silver_bullet_monthly_loss_cut),
+                    ("monthly_cut_leverage", args.silver_bullet_monthly_cut_leverage),
+                    ("monthly_win_trigger", args.silver_bullet_monthly_win_trigger),
+                    ("monthly_win_leverage", args.silver_bullet_monthly_win_leverage),
+                    ("monthly_giveback", args.silver_bullet_monthly_giveback),
+                    ("monthly_halt_after_loss_cut",
+                     args.silver_bullet_monthly_halt or silver_rules.monthly_halt_after_loss_cut),
+                ) if value is not None
+            }
+            if "monthly_cut_leverage" in schedule_kwargs and "monthly_loss_cut" not in schedule_kwargs:
+                schedule_kwargs["monthly_loss_cut"] = silver_rules.monthly_loss_cut
+            silver_rules = replace(silver_rules, **schedule_kwargs)
+        except ValueError as exc:
+            parser.error(str(exc))
+    lock_args = (args.silver_bullet_monthly_lock_trigger, args.silver_bullet_monthly_lock_min_openings)
+    if any(value is not None for value in lock_args):
+        if not args.silver_bullet or not silver_rules.lock_monthly_targets:
+            parser.error("Monthly lock options require --silver-bullet with monthly target locking enabled")
+        try:
             silver_rules = replace(
                 silver_rules,
-                monthly_loss_cut=(args.silver_bullet_monthly_loss_cut
-                                  if args.silver_bullet_monthly_loss_cut is not None
-                                  else silver_rules.monthly_loss_cut),
-                monthly_cut_leverage=(args.silver_bullet_monthly_cut_leverage
-                                      if args.silver_bullet_monthly_cut_leverage is not None
-                                      else silver_rules.monthly_cut_leverage),
-                monthly_win_trigger=(args.silver_bullet_monthly_win_trigger
-                                     if args.silver_bullet_monthly_win_trigger is not None
-                                     else silver_rules.monthly_win_trigger),
-                monthly_win_leverage=(args.silver_bullet_monthly_win_leverage
-                                      if args.silver_bullet_monthly_win_leverage is not None
-                                      else silver_rules.monthly_win_leverage),
-                monthly_halt_after_loss_cut=(args.silver_bullet_monthly_halt
-                                             or silver_rules.monthly_halt_after_loss_cut),
+                monthly_lock_trigger=args.silver_bullet_monthly_lock_trigger,
+                monthly_lock_min_openings=(args.silver_bullet_monthly_lock_min_openings
+                                           if args.silver_bullet_monthly_lock_min_openings is not None
+                                           else silver_rules.monthly_lock_min_openings),
             )
         except ValueError as exc:
             parser.error(str(exc))

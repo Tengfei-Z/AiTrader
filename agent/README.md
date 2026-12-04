@@ -338,6 +338,57 @@ python -m agent.backtest.smt --start 2023-11-14 --end 2026-12-01 --out log/ict-s
 如果缺少标记价、成交无法结算或区间触及保证金门槛，报告将该窗口标为未能确认。
 复跑已生成的报告时沿用对应的仓位档位和标记价快照。所有费用基于回放假设。
 
+## Neon Star（新星）· 最新封装策略（2026-12-04）
+
+`neon-star` 在 `ict-tide` 基础上新增**峰值回撤降档**并把 win 档杠杆提升到 25X，
+是本轮「平均月收益 ≥80% / 最差月 ≥+50%」目标研究的最终交付配置
+（完整搜索与证伪记录见 `doc/neon-star-monthly-target-research.md`）。
+
+### 与 ICT Tide 的差异
+
+| 层 | ict-tide | neon-star |
+| --- | --- | --- |
+| 杠杆调度 | −10%→1X，+20%→**20X** | −10%→1X，+20%→**25X** |
+| 峰值回撤降档 | 无 | 月 PnL 峰值曾破 +20% 后，自峰值**回吐 50%→1X**，PnL 创当月新高前保持 1X |
+| 月度锁定 | 硬编码 30% | 可配置（`--silver-bullet-monthly-lock-trigger`），默认仍 30% |
+
+### 验收结果（OKX BTC-USDT-SWAP，2023-12→2026-11，连续复利，2/5bps）
+
+| 指标 | ict-tide | **neon-star** |
+| --- | ---: | ---: |
+| 平均月收益（算术） | +39.0% | **+48.7%** |
+| 几何月均（可持续口径） | +6.9% | **+11.7%** |
+| 月收益中位数 / 最差月 | −17.1% / −23.3% | −12.9% / **−23.3%** |
+| 连续复利净收益 | +597% | **+4,657%** |
+| 高费（4/8bps）复利 | −95.7% | **+375.9%** |
+| 强平核验 | 1 分钟复核安全 | 4H 疑似全部 1 分钟复核安全（最差盈余 +1.32% 名义） |
+
+### 为什么 win 档杠杆停在 25X
+
+1 分钟标记价逐笔核验：20x/25x 全部安全（最差盈余 +2.81%/+1.32%）；30x 出现 5 笔
+负盈余、40x 出现 17 笔（最差 −7.13%）——名义平均月收益 +135.7% 的 40x 配置在真实
+环境中会被强平。**算术平均月收益指标会被不可执行的杠杆路径欺骗**，任何候选配置
+必须通过 `log/verify_1m.py`（4H 疑似 → 1 分钟标记价逐分钟复核）才算可执行。
+
+### 已知风险
+
+1. 中位数月仍为负（−12.9%），19/35 个月亏损；收益由少数强势月贡献。
+2. 后段（2026 验证窗）平均月收益衰减到 +10.6%，参数对 2026 年样本外表现已减弱。
+3. 40x–60x 的高平均配置全部被强平核验证伪——不要为了名义平均提高杠杆。
+
+### 复现
+
+```bash
+agent/.venv/bin/python -m agent.backtest \
+  --data log/neon-star-data \
+  --split 2026-01-01 --silver-bullet --silver-bullet-profile neon-star \
+  --position-tiers log/okx-cross-tiers.json \
+  --mark-4h log/okx-mark-4h.json \
+  --initial-equity 10000 --out log/neon-star-acceptance
+# 1 分钟强平复核（对 4H 疑似信号逐分钟验证）：
+agent/.venv/bin/python log/verify_1m.py log/neon-star-acceptance full
+```
+
 ## ICT Tide（潮汐）· 已封装的正式策略
 
 `ict-tide` 是本仓库当前唯一推荐上线的封装策略（profile 名 `ict-tide`），在

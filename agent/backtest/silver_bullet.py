@@ -123,6 +123,15 @@ class SilverBulletRules:
     monthly_win_leverage: Decimal | None = None
     # 触发月度亏损熔断后，当月剩余时间不再开新仓（持仓照常按结构管理）。
     monthly_halt_after_loss_cut: bool = False
+    # 月度目标锁定触发线：当月开仓达 monthly_lock_min_openings 且空仓时，
+    # 平仓权益较月初升超该比例后锁定当月剩余交易。None 表示沿用
+    # MIN_MONTHLY_NET_RETURN（平均收益目标线）。
+    monthly_lock_trigger: Decimal | None = None
+    monthly_lock_min_openings: int = MIN_MONTHLY_OPENINGS
+    # 月内峰值回撤降档：当月平仓权益 PnL 峰值曾达 win 触发线后，若 PnL 自峰值
+    # 回落该比例（如 0.3 = 回吐峰值的 30%），当月剩余挂单降为 cut 杠杆。
+    # None 表示不启用。用于截断升档后的反转左尾。
+    monthly_giveback: Decimal | None = None
     fvg_stop: FVGStopRules | None = None
     liquidity_draw: bool = False
     sweep_lookback_bars: int = 0
@@ -313,6 +322,18 @@ class SilverBulletRules:
                 raise ValueError(f"The {name} must be between 1 and 100")
         if (self.monthly_win_trigger is not None) != (self.monthly_win_leverage is not None):
             raise ValueError("The monthly win trigger and leverage must be set together")
+        if self.monthly_giveback is not None and self.monthly_win_trigger is None:
+            raise ValueError("The monthly giveback requires a monthly win trigger to reference the peak")
+        if self.monthly_lock_trigger is not None and (
+            not self.monthly_lock_trigger.is_finite() or self.monthly_lock_trigger <= 0
+        ):
+            raise ValueError("The monthly lock trigger must be a finite positive fraction")
+        if not 1 <= self.monthly_lock_min_openings <= 1000:
+            raise ValueError("The monthly lock minimum openings must be between 1 and 1000")
+        if self.monthly_giveback is not None and (
+            not self.monthly_giveback.is_finite() or not 0 < self.monthly_giveback < 1
+        ):
+            raise ValueError("The monthly giveback must be a finite fraction strictly between 0 and 1")
 
     @property
     def flat_at_ny_close(self) -> bool:
@@ -384,6 +405,22 @@ ICT_TIDE_RULES = replace(
     monthly_win_trigger=Decimal("0.20"),
     monthly_win_leverage=Decimal(20),
     monthly_halt_after_loss_cut=True,
+)
+# Neon Star：ICT Tide 基座 + 峰值回撤降档（monthly_giveback）+ 25X win 档杠杆。
+# 在 tide 的「亏损退潮 1X / 盈利涨潮升档」之上，新增：当月 PnL 峰值曾升破 win 触发线后，
+# 自峰值回吐 giveback 比例（此处 50%）即降回 1X，且在 PnL 重新创出当月新高前保持 1X。
+# 该机制截断升档后的反转左尾。win 档杠杆经 1 分钟标记价逐笔强平核验收敛到 25X：
+# 30x 出现 5 笔负盈余（真实环境会强平），25x 全区间最差盈余 +1.32% 名义。
+# 2023-12→2026-11 验收（连续复利）：平均月收益 +48.7%，几何月均 +11.7%，
+# 最差月 −23.3%，连续复利 +4,657%，高费（4/8bps）情景 +376%。
+NEON_STAR_PROFILE = "neon-star"
+NEON_STAR_RULES = replace(
+    STRUCTURAL_STOP_10X_RULES,
+    monthly_loss_cut=Decimal("0.10"),
+    monthly_cut_leverage=Decimal(1),
+    monthly_win_trigger=Decimal("0.20"),
+    monthly_win_leverage=Decimal(25),
+    monthly_giveback=Decimal("0.5"),
 )
 SWEEP_DRAW_RULES = replace(LIQUIDITY_DRAW_RULES, sweep_lookback_bars=12)
 SESSION_FVG_RULES = replace(
@@ -1202,6 +1239,7 @@ class SilverBulletReplay(Replay):
         self.month_target_locked = False
         self.month_leverage_state = None
         self.month_halted = False
+        self.month_giveback_tripped = False
 
     def scheduled_leverage(self) -> Decimal | None:
         """Month-to-date equity schedule for the cross-margin leverage (1-100x allowed)."""
@@ -1213,9 +1251,21 @@ class SilverBulletReplay(Replay):
         opening = self.month_equity.get(self.risk_month_start)
         if opening is None or opening <= 0:
             return None
-        pnl_fraction = (self.cash - opening) / opening
+        pnl = self.cash - opening
+        new_high = pnl > self.month_peak_pnl
+        self.month_peak_pnl = max(self.month_peak_pnl, pnl)
+        pnl_fraction = pnl / opening
         if rules.monthly_loss_cut is not None and pnl_fraction <= -rules.monthly_loss_cut:
             return rules.monthly_cut_leverage
+        # 峰值回撤降档：峰值曾升破 win 触发线后，自峰值回吐 monthly_giveback 比例即降档，
+        # 且在 PnL 重新升破原峰值（新高）前保持降档，优先于 win 重新升档。
+        if (rules.monthly_giveback is not None
+                and self.month_peak_pnl >= opening * rules.monthly_win_trigger):
+            if self.month_giveback_tripped or pnl <= self.month_peak_pnl * (1 - rules.monthly_giveback):
+                self.month_giveback_tripped = True
+                if not new_high:
+                    return rules.monthly_cut_leverage
+            self.month_giveback_tripped = False
         if (rules.monthly_win_trigger is not None and rules.monthly_win_leverage is not None
                 and pnl_fraction >= rules.monthly_win_trigger):
             return rules.monthly_win_leverage
@@ -1259,16 +1309,20 @@ class SilverBulletReplay(Replay):
             self.begin_risk_month(boundary)
 
     def lock_month_if_met(self, now: int) -> None:
-        if (self.month_target_locked or self.month_openings < MIN_MONTHLY_OPENINGS
+        rules = self.silver_rules
+        trigger = (rules.monthly_lock_trigger if rules.monthly_lock_trigger is not None
+                   else MIN_MONTHLY_NET_RETURN)
+        if (self.month_target_locked or self.month_openings < rules.monthly_lock_min_openings
                 or self.order is not None or self.position is not None):
             return
         opening_equity = self.month_equity.get(self.risk_month_start)
         if (opening_equity is not None and opening_equity > 0
-                and self.cash - opening_equity >= opening_equity * MIN_MONTHLY_NET_RETURN):
+                and self.cash - opening_equity >= opening_equity * trigger):
             self.month_target_locked = True
             self.record("month_locked", now, None, "performance_targets", {
                 "month_start_ms": self.risk_month_start, "openings": self.month_openings,
                 "opening_equity_usdt": opening_equity, "cash_usdt": self.cash,
+                "trigger": trigger,
             })
 
     def risk_budget(self) -> Decimal:
