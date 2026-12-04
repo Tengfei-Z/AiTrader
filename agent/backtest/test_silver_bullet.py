@@ -919,6 +919,54 @@ class SilverBulletTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             replace(SilverBulletRules(), monthly_giveback=Decimal("0.30"))
 
+    def test_equity_drawdown_cut_spans_months_until_rearm(self):
+        unit = Decimal(1)
+        contract = Contract(unit, unit, unit, Decimal("0.01"))
+        tiers = [{"instFamily": "BTC-USDT", "maxSz": "340000", "maxLever": "100", "imr": "0.01"}]
+        margin = CrossMarginSizing.from_position_tiers(Decimal(10), tiers)
+        rules = replace(SilverBulletRules(), monthly_loss_cut=Decimal("0.10"),
+                        monthly_win_trigger=Decimal("0.20"), monthly_win_leverage=Decimal(25),
+                        equity_dd_cut=Decimal("0.45"), equity_dd_rearm=Decimal("0.8"))
+        replay = SilverBulletReplay(contract, Costs(), Decimal(10_000), rules, cross_margin=margin)
+        start = int(datetime(2026, 3, 1, tzinfo=UTC).timestamp()) * 1000
+        replay.begin_risk_month(start)
+        replay.month_equity[start] = Decimal(10_000)
+        # A modest equity high raises the peak and stays at base leverage.
+        replay.cash = Decimal(11_500)
+        self.assertIsNone(replay.scheduled_leverage())
+        self.assertEqual(replay.run_peak_equity, Decimal(11_500))
+        # Below the cut line: still base leverage.
+        replay.cash = Decimal(10_500)
+        self.assertIsNone(replay.scheduled_leverage())
+        # A 45% drawdown from the peak trips the account cut.
+        replay.cash = Decimal(6_000)
+        self.assertEqual(replay.scheduled_leverage(), Decimal(1))
+        # Recovery to 80% of the peak releases the cut (month PnL is negative here,
+        # so no monthly tier applies and base leverage resumes).
+        replay.cash = Decimal(9_200)
+        self.assertIsNone(replay.scheduled_leverage())
+        self.assertFalse(replay.account_dd_tripped)
+        # Between the cut line and the rearm line it trips again.
+        replay.cash = Decimal(6_200)
+        self.assertEqual(replay.scheduled_leverage(), Decimal(1))
+        # A new all-time high also releases the cut (and passes the win trigger).
+        replay.cash = Decimal(12_000)
+        self.assertEqual(replay.scheduled_leverage(), Decimal(25))
+        self.assertFalse(replay.account_dd_tripped)
+        # The trip survives a month boundary.
+        replay.cash = Decimal(6_500)
+        self.assertEqual(replay.scheduled_leverage(), Decimal(1))
+        replay.mark_month_end(start + 31 * 24 * 60 * 60 * 1000, 6_500)
+        self.assertEqual(replay.scheduled_leverage(), Decimal(1))
+
+    def test_equity_drawdown_rule_validation(self):
+        with self.assertRaises(ValueError):
+            replace(SilverBulletRules(), equity_dd_cut=Decimal(0))
+        with self.assertRaises(ValueError):
+            replace(SilverBulletRules(), equity_dd_cut=Decimal(1))
+        with self.assertRaises(ValueError):
+            replace(SilverBulletRules(), equity_dd_cut=Decimal("0.45"), equity_dd_rearm=Decimal("0.4"))
+
     def test_monthly_targets_require_both_thresholds_in_the_same_complete_month(self):
         def month(openings, rate, *, full=True):
             return {"full_month": full, "openings": openings,

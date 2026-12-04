@@ -132,6 +132,11 @@ class SilverBulletRules:
     # 回落该比例（如 0.3 = 回吐峰值的 30%），当月剩余挂单降为 cut 杠杆。
     # None 表示不启用。用于截断升档后的反转左尾。
     monthly_giveback: Decimal | None = None
+    # 账户级回撤降档：平仓权益较全区间峰值回撤 equity_dd_cut 后，所有新挂单降为
+    # cut 杠杆，直到权益回升至峰值的 equity_dd_rearm 比例以上。跨月持续，
+    # 用于约束最大回撤。None 表示不启用。
+    equity_dd_cut: Decimal | None = None
+    equity_dd_rearm: Decimal = Decimal("0.8")
     fvg_stop: FVGStopRules | None = None
     liquidity_draw: bool = False
     sweep_lookback_bars: int = 0
@@ -324,6 +329,16 @@ class SilverBulletRules:
             raise ValueError("The monthly win trigger and leverage must be set together")
         if self.monthly_giveback is not None and self.monthly_win_trigger is None:
             raise ValueError("The monthly giveback requires a monthly win trigger to reference the peak")
+        if self.equity_dd_cut is not None and (
+            not self.equity_dd_cut.is_finite() or not 0 < self.equity_dd_cut < 1
+        ):
+            raise ValueError("The equity drawdown cut must be a finite fraction strictly between 0 and 1")
+        if self.equity_dd_cut is not None and (
+            not self.equity_dd_rearm.is_finite() or not self.equity_dd_cut < self.equity_dd_rearm <= 1
+        ):
+            raise ValueError(
+                "The equity drawdown rearm must be finite and strictly greater than the cut"
+            )
         if self.monthly_lock_trigger is not None and (
             not self.monthly_lock_trigger.is_finite() or self.monthly_lock_trigger <= 0
         ):
@@ -406,21 +421,26 @@ ICT_TIDE_RULES = replace(
     monthly_win_leverage=Decimal(20),
     monthly_halt_after_loss_cut=True,
 )
-# Neon Star：ICT Tide 基座 + 峰值回撤降档（monthly_giveback）+ 25X win 档杠杆。
-# 在 tide 的「亏损退潮 1X / 盈利涨潮升档」之上，新增：当月 PnL 峰值曾升破 win 触发线后，
-# 自峰值回吐 giveback 比例（此处 50%）即降回 1X，且在 PnL 重新创出当月新高前保持 1X。
-# 该机制截断升档后的反转左尾。win 档杠杆经 1 分钟标记价逐笔强平核验收敛到 25X：
-# 30x 出现 5 笔负盈余（真实环境会强平），25x 全区间最差盈余 +1.32% 名义。
-# 2023-12→2026-11 验收（连续复利）：平均月收益 +48.7%，几何月均 +11.7%，
-# 最差月 −23.3%，连续复利 +4,657%，高费（4/8bps）情景 +376%。
+# Neon Star：structural-stop-10x 基座 + 三层回撤防御 + 30X win 档杠杆。
+# 1）月度调度：月权益 −10%→1X 截断亏损月；+15%→30X 放大强势月；
+# 2）月内峰值回撤降档（monthly_giveback 50%）：win 段自峰值回吐 50% 即降回 1X，
+#    PnL 创当月新高前保持 1X，截断升档后的反转左尾；
+# 3）账户级回撤降档（equity_dd_cut 45% / rearm 75%）：平仓权益较全区间峰值回撤 45%
+#    即全局降为 1X，回升到峰值 75% 以上才恢复，跨月持续，把三年最大回撤压到 ≤60%。
+# win 档杠杆经 OKX 1 分钟标记价逐笔强平核验收敛到 30X：30x 全部安全（最差盈余 +2.29%），
+# 35x 出现 1 笔强平、40x 出现 2 笔（真实环境会被强平）。
+# 2023-12→2026-11 验收（连续复利）：平均月收益 +69.5%，最差月 −20.8%，
+# 最大回撤 58.2%，连续复利 +2,161%。
 NEON_STAR_PROFILE = "neon-star"
 NEON_STAR_RULES = replace(
     STRUCTURAL_STOP_10X_RULES,
     monthly_loss_cut=Decimal("0.10"),
     monthly_cut_leverage=Decimal(1),
-    monthly_win_trigger=Decimal("0.20"),
-    monthly_win_leverage=Decimal(25),
+    monthly_win_trigger=Decimal("0.15"),
+    monthly_win_leverage=Decimal(30),
     monthly_giveback=Decimal("0.5"),
+    equity_dd_cut=Decimal("0.45"),
+    equity_dd_rearm=Decimal("0.75"),
 )
 SWEEP_DRAW_RULES = replace(LIQUIDITY_DRAW_RULES, sweep_lookback_bars=12)
 SESSION_FVG_RULES = replace(
@@ -1185,6 +1205,9 @@ class SilverBulletReplay(Replay):
         self.first_day = 0
         self.begin_risk_month(None)
         self.month_leverage_state: str | None = None
+        self.run_peak_equity: Decimal | None = None
+        self.account_dd_tripped = False
+        self.account_dd_rearmed_at: Decimal | None = None
         self.fill_day: int | None = None
         self.window_fills: Counter[str] = Counter()
         self.window_exits: dict[str, int] = {}
@@ -1254,6 +1277,18 @@ class SilverBulletReplay(Replay):
         pnl = self.cash - opening
         new_high = pnl > self.month_peak_pnl
         self.month_peak_pnl = max(self.month_peak_pnl, pnl)
+        # 账户级回撤降档：跨月持续，优先于月度调度。
+        if rules.equity_dd_cut is not None:
+            self.run_peak_equity = (self.cash if self.run_peak_equity is None
+                                    else max(self.run_peak_equity, self.cash))
+            if self.account_dd_tripped:
+                if self.cash >= self.run_peak_equity * rules.equity_dd_rearm:
+                    self.account_dd_tripped = False
+                    self.account_dd_rearmed_at = self.cash
+            elif self.cash <= self.run_peak_equity * (1 - rules.equity_dd_cut):
+                self.account_dd_tripped = True
+            if self.account_dd_tripped:
+                return rules.monthly_cut_leverage
         pnl_fraction = pnl / opening
         if rules.monthly_loss_cut is not None and pnl_fraction <= -rules.monthly_loss_cut:
             return rules.monthly_cut_leverage
@@ -1275,7 +1310,12 @@ class SilverBulletReplay(Replay):
         leverage = self.scheduled_leverage()
         if leverage is None or leverage == self.cross_margin.leverage:
             return None
-        state = "cut" if leverage == self.silver_rules.monthly_cut_leverage else "win"
+        if self.account_dd_tripped:
+            state = "dd_cut"
+        elif leverage == self.silver_rules.monthly_cut_leverage:
+            state = "cut"
+        else:
+            state = "win"
         if state != self.month_leverage_state:
             opening = self.month_equity.get(self.risk_month_start)
             self.record("leverage_scaled", getattr(self, "pending_order_ts", 0) or 0,

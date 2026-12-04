@@ -1108,6 +1108,16 @@ def main() -> None:
                         help="Minimum month-to-date openings before the monthly lock may engage (default 30)")
     parser.add_argument("--silver-bullet-monthly-giveback", type=Decimal,
                         help="De-leverage the remaining orders of a UTC month once closed PnL falls this fraction below its month-to-date peak, after the peak passed the win trigger")
+    parser.add_argument("--silver-bullet-equity-dd-cut", type=Decimal,
+                        help="De-leverage all new orders to the cut leverage once closed equity falls this fraction below its all-time peak (spans months)")
+    parser.add_argument("--silver-bullet-equity-dd-rearm", type=Decimal,
+                        help="Release the account drawdown cut once closed equity recovers to this fraction of its all-time peak (default 0.8)")
+    parser.add_argument("--silver-bullet-monthly-profit-trigger", type=Decimal,
+                        help="Activate the monthly profit retention risk budget once month-to-date PnL passes this fraction of the opening equity")
+    parser.add_argument("--silver-bullet-monthly-retained-gain", type=Decimal,
+                        help="Fraction of the month-to-date PnL peak protected from new risk by the retention budget")
+    parser.add_argument("--silver-bullet-monthly-buffer-risk", type=Decimal,
+                        help="Fraction of the retention buffer usable as the risk budget for new orders")
     parser.add_argument("--silver-bullet-fvg-stop-switch-bps", type=int,
                         help="Switch from the hourly stop to the FVG stop at this baseline distance, or always with 0")
     parser.add_argument("--silver-bullet-fvg-stop-min-bps", type=int,
@@ -1317,6 +1327,10 @@ def main() -> None:
         args.silver_bullet_monthly_loss_cut, args.silver_bullet_monthly_cut_leverage,
         args.silver_bullet_monthly_win_trigger, args.silver_bullet_monthly_win_leverage,
         args.silver_bullet_monthly_giveback,
+        args.silver_bullet_equity_dd_cut,
+        args.silver_bullet_monthly_profit_trigger,
+        args.silver_bullet_monthly_retained_gain,
+        args.silver_bullet_monthly_buffer_risk,
     )
     if any(value is not None for value in schedule_args) or args.silver_bullet_monthly_halt:
         if not args.silver_bullet or args.cross_leverage is None:
@@ -1331,6 +1345,11 @@ def main() -> None:
                     ("monthly_giveback", args.silver_bullet_monthly_giveback),
                     ("monthly_halt_after_loss_cut",
                      args.silver_bullet_monthly_halt or silver_rules.monthly_halt_after_loss_cut),
+                    ("equity_dd_cut", args.silver_bullet_equity_dd_cut),
+                    ("equity_dd_rearm", args.silver_bullet_equity_dd_rearm),
+                    ("monthly_profit_trigger", args.silver_bullet_monthly_profit_trigger),
+                    ("monthly_retained_gain", args.silver_bullet_monthly_retained_gain),
+                    ("monthly_buffer_risk", args.silver_bullet_monthly_buffer_risk),
                 ) if value is not None
             }
             if "monthly_cut_leverage" in schedule_kwargs and "monthly_loss_cut" not in schedule_kwargs:
