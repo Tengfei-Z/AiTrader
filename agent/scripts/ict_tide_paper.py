@@ -30,7 +30,9 @@ import httpx
 
 from ..backtest.ict import MINUTE, Bar
 from ..backtest.replay import Contract, Costs, CrossMarginSizing
-from ..backtest.silver_bullet import ICT_TIDE_RULES, SilverBulletReplay
+from ..backtest.silver_bullet import (
+    ICT_TIDE_RULES, MANFAN_RULES, NEON_STAR_GUARDED_RULES, SilverBulletReplay,
+)
 from ..core.config import get_settings
 from ..core.okx_client import OKXClient
 
@@ -84,7 +86,7 @@ class TideMirror:
     """把 replay 事件镜像到 OKX 模拟盘。"""
 
     def __init__(self, okx: OKXClient, contract: dict, *, place_orders: bool, pos_mode: str,
-                 mirror_start_ts: int) -> None:
+                 mirror_start_ts: int, profile: str = "ict-tide") -> None:
         self.okx = okx
         self.contract = contract
         self.place_orders = place_orders
@@ -94,6 +96,7 @@ class TideMirror:
         self.pending: int | None = None
         self.demo_order_id: str | None = None
         self.sl_algo_id: str | None = None
+        self.profile = profile
         self.log = EVENT_LOG.open("a")
 
     def record(self, payload: dict) -> None:
@@ -233,6 +236,13 @@ class TideMirror:
             self.record({"mirror": "censored", "reason": reason})
 
 
+STRATEGY_PROFILES = {
+    "ict-tide": (ICT_TIDE_RULES, Decimal(10)),
+    "manfan": (MANFAN_RULES, Decimal(7)),
+    "neon-star-guarded": (NEON_STAR_GUARDED_RULES, Decimal(10)),
+}
+
+
 def run_replay(replay: SilverBulletReplay, bars: list[Bar], enabled_from: int) -> None:
     for bar in bars:
         busy = replay.order is not None or replay.position is not None
@@ -241,9 +251,12 @@ def run_replay(replay: SilverBulletReplay, bars: list[Bar], enabled_from: int) -
 
 async def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--profile", choices=sorted(STRATEGY_PROFILES), default="manfan",
+                        help="策略档位（默认 manfan）")
     parser.add_argument("--paper-equity", type=Decimal, default=Decimal(10_000))
     parser.add_argument("--warmup-days", type=int, default=21)
-    parser.add_argument("--leverage", type=Decimal, default=Decimal(10))
+    parser.add_argument("--leverage", type=Decimal, default=None,
+                        help="覆盖策略默认基座杠杆（manfan=7X，ict-tide/neon-star-guarded=10X）")
     parser.add_argument("--no-orders", action="store_true", help="试运行：只记录信号，不向模拟盘下单")
     parser.add_argument("--poll-seconds", type=float, default=15.0)
     args = parser.parse_args()
@@ -266,8 +279,11 @@ async def main() -> None:
     tick = Decimal(contract["tickSz"])
     contract_spec = Contract(tick, Decimal(contract["lotSz"]), Decimal(contract["minSz"]),
                              Decimal(contract["ctVal"]) * Decimal(contract["ctMult"]))
-    margin = CrossMarginSizing.from_position_tiers(args.leverage, tiers)
-    replay = SilverBulletReplay(contract_spec, Costs(), args.paper_equity, ICT_TIDE_RULES,
+    default_lever = STRATEGY_PROFILES[args.profile][1]
+    base_lever = args.leverage if args.leverage is not None else default_lever
+    profile_rules = STRATEGY_PROFILES[args.profile][0]
+    margin = CrossMarginSizing.from_position_tiers(base_lever, tiers)
+    replay = SilverBulletReplay(contract_spec, Costs(), args.paper_equity, profile_rules,
                                 cross_margin=margin)
 
     settings = get_settings()
@@ -283,11 +299,11 @@ async def main() -> None:
         except Exception as error:  # noqa: BLE001
             print(f"警告：无法读取账户模式（{error}），按净持仓处理", flush=True)
     mirror = TideMirror(okx, contract, place_orders=not args.no_orders, pos_mode=pos_mode,
-                        mirror_start_ts=mirror_start_ts)
+                        mirror_start_ts=mirror_start_ts, profile=args.profile)
     if not args.no_orders:
         try:
-            await okx.set_leverage(lever=str(args.leverage), mgn_mode="cross", inst_id=INST_ID)
-            mirror.record({"mirror": "set_leverage", "lever": str(args.leverage)})
+            await okx.set_leverage(lever=str(base_lever), mgn_mode="cross", inst_id=INST_ID)
+            mirror.record({"mirror": "set_leverage", "lever": str(base_lever)})
         except Exception as error:  # noqa: BLE001 -- 白名单/凭证问题不阻断纸面实测
             mirror.record({"mirror": "set_leverage_failed", "error": str(error)})
             print(f"警告：模拟盘杠杆设置失败（{error}）；继续以纸面模式运行", flush=True)
