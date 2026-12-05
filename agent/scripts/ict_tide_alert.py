@@ -18,6 +18,12 @@ from datetime import datetime, timezone
 from email.mime.text import MIMEText
 from pathlib import Path
 
+try:
+    from dotenv import load_dotenv
+    load_dotenv(Path(__file__).resolve().parents[2] / ".env")  # 仓库根目录
+except ImportError:
+    pass
+
 STATE_DIR = Path("log/ict-tide-paper")
 
 
