@@ -361,6 +361,18 @@ async def main() -> None:
         except (httpx.HTTPError, OSError) as error:
             print(f"[{datetime.now(tz=UTC).isoformat()}] 网络异常，下轮重试: {error}", flush=True)
             poll_begin = (last_ts + MINUTE) if last_ts is not None else warmup_begin
+        # 策略切换自检：desired_profile.json 与当前档位不一致时自退，launchd 秒级拉起新策略。
+        wanted = None
+        desired = STATE_PATH.parent / "desired_profile.json"
+        if desired.exists():
+            try:
+                wanted = json.loads(desired.read_text()).get("profile")
+            except json.JSONDecodeError:
+                pass
+        if wanted in STRATEGY_PROFILES and wanted != args.profile:
+            print(f"[{datetime.now(tz=UTC).isoformat()}] 策略切换 {args.profile} → {wanted}，退出交由 launchd 重启",
+                  flush=True)
+            return
         await asyncio.sleep(args.poll_seconds)
 
 

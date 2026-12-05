@@ -9,8 +9,6 @@
         <string>/Users/tengfei/ICTtrader/agent/.venv/bin/python</string>
         <string>-m</string>
         <string>agent.scripts.ict_tide_paper</string>
-        <string>--profile</string>
-        <string>manfan</string>
         <string>--paper-equity</string>
         <string>10000</string>
     </array>

@@ -146,19 +146,11 @@ async fn select_strategy(
             Json(serde_json::json!({ "code": "500", "msg": error.to_string() })),
         )
     })?;
-    // 通过 launchd 重启 runner（KeepAlive 拉起后读取 desired_profile.json）。
-    let uid = std::process::Command::new("id")
-        .args(["-u"])
-        .output()
-        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
-        .unwrap_or_else(|_| "501".to_string());
-    let restart = Command::new("launchctl")
-        .args(["kickstart", "-k", &format!("gui/{uid}"), LAUNCHD_LABEL])
-        .output();
-    let restarted = restart.map(|output| output.status.success()).unwrap_or(false);
+    // runner 每 15 秒自检 desired_profile.json，发现档位变更后自退，
+    // 由 launchd KeepAlive 拉起新策略——后端无需操作 launchctl。
     Ok(Json(serde_json::json!({
         "code": "0",
-        "data": { "profile": payload.profile, "restarted": restarted }
+        "data": { "profile": payload.profile, "applied": true, "note": "runner 将在下一轮询自检并经 launchd 重启" }
     })))
 }
 
