@@ -2,6 +2,7 @@ import { Col, Flex, Row, message } from 'antd';
 import { useMemo } from 'react';
 import EquityCurveCard from '@components/EquityCurveCard';
 import MarketStrip from '@components/MarketStrip';
+import PaperTradingCard from '@components/PaperTradingCard';
 import PositionsHistoryCard from '@components/PositionsHistoryCard';
 import { useBalanceSnapshots } from '@hooks/useBalanceSnapshots';
 import { useLatestBalanceSnapshot } from '@hooks/useLatestBalanceSnapshot';
@@ -125,6 +126,11 @@ const AiConsolePage = () => {
         profitPercent={profitPercent}
       />
 
+      <Row gutter={[24, 24]} align="stretch">
+        <Col xs={24} style={{ display: 'flex' }}>
+          <PaperTradingCard />
+        </Col>
+      </Row>
       <Row gutter={[24, 24]} align="stretch">
         <Col xs={24} xl={13} style={{ display: 'flex' }}>
           <EquityCurveCard

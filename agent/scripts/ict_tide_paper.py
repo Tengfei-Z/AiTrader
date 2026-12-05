@@ -97,6 +97,7 @@ class TideMirror:
         self.demo_order_id: str | None = None
         self.sl_algo_id: str | None = None
         self.profile = profile
+        self.lever = None  # 运行时由 runner 注入当前基座杠杆
         self.log = EVENT_LOG.open("a")
 
     def record(self, payload: dict) -> None:
@@ -251,8 +252,8 @@ def run_replay(replay: SilverBulletReplay, bars: list[Bar], enabled_from: int) -
 
 async def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--profile", choices=sorted(STRATEGY_PROFILES), default="manfan",
-                        help="策略档位（默认 manfan）")
+    parser.add_argument("--profile", choices=sorted(STRATEGY_PROFILES), default=None,
+                        help="策略档位（缺省读取 desired_profile.json，再缺省 manfan）")
     parser.add_argument("--paper-equity", type=Decimal, default=Decimal(10_000))
     parser.add_argument("--warmup-days", type=int, default=21)
     parser.add_argument("--leverage", type=Decimal, default=None,
@@ -264,6 +265,17 @@ async def main() -> None:
     STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
     EVENT_LOG.parent.mkdir(parents=True, exist_ok=True)
     state = json.loads(STATE_PATH.read_text()) if STATE_PATH.exists() else {}
+    if args.profile is None:
+        # 后端/前端切换策略时写入 desired_profile.json，launchd 重启后生效。
+        desired = STATE_PATH.parent / "desired_profile.json"
+        args.profile = "manfan"
+        if desired.exists():
+            try:
+                wanted = json.loads(desired.read_text()).get("profile")
+                if wanted in STRATEGY_PROFILES:
+                    args.profile = wanted
+            except json.JSONDecodeError:
+                pass
     last_ts: int | None = state.get("last_bar_ms")
     warmup_begin = utc_ms() - args.warmup_days * 86_400_000
     warmup_begin -= warmup_begin % MINUTE
@@ -289,6 +301,13 @@ async def main() -> None:
     settings = get_settings()
     print(f"OKX simulated={settings.okx_use_simulated} orders={'OFF(试运行)' if args.no_orders else 'ON'}",
           flush=True)
+    # 服务启动系统通知（launchd 启动/重启时用户可见）。
+    try:
+        from .ict_tide_alert import notify_macos
+        notify_macos("ICT Tide 模拟盘已启动",
+                     f"策略 {args.profile} · 基座 {base_lever}X · 纸面权益 {args.paper_equity} USDT")
+    except Exception as error:  # noqa: BLE001 -- 通知失败不阻断交易
+        print(f"启动通知失败: {error}", flush=True)
     okx = OKXClient()
     mirror_start_ts = utc_ms()
     pos_mode = "net_mode"
@@ -303,6 +322,7 @@ async def main() -> None:
     if not args.no_orders:
         try:
             await okx.set_leverage(lever=str(base_lever), mgn_mode="cross", inst_id=INST_ID)
+            mirror.lever = str(base_lever)
             mirror.record({"mirror": "set_leverage", "lever": str(base_lever)})
         except Exception as error:  # noqa: BLE001 -- 白名单/凭证问题不阻断纸面实测
             mirror.record({"mirror": "set_leverage_failed", "error": str(error)})
