@@ -432,16 +432,18 @@ ICT_TIDE_RULES = replace(
     monthly_win_leverage=Decimal(20),
     monthly_halt_after_loss_cut=True,
 )
-# ICT Tide Plus（潮汐·满帆）：基座 7X（--cross-leverage 7）+ 满帆 30X（win 8% 触发）
-# + 满帆一击（当月 30X 仓净亏损后本月不再升帆）。无月度亏损熔断。
-# 2023-12→2026-11 连续复利（OKX VIP0 费率）实测：平均月收益 +49.9%（口径见
-# log/ict-tide-sail30-acceptance），最差月 −38.0%，最大回撤 87.0%，
-# 连续复利 +9,382.75%（10,000 → 948,275 USDT）。
-# 1 分钟标记价强平核验：6 笔疑似全部安全（最差盈余 +1.06%）——VERIFIED。
-# 同族满帆 40X 版本（+9,920.55%）被强平核验证伪（12/20 笔真实强平，最差 −1.77%），
-# 满帆 40X 为本策略族强平禁区，30X 是「万级复利」的可执行上界。
-ICT_TIDE_PLUS_PROFILE = "ict-tide-plus"
-ICT_TIDE_PLUS_RULES = replace(
+# 满帆（Man Fan）——本策略族的正式交付版，profile `manfan`。
+# 构成：structural-stop-10x 基座 + 基座 7X（CLI --cross-leverage 7）+ 满帆 30X
+#（月内浮盈 +8% 触发升帆）+ 亏损 −10% 降帆 1X + 满帆一击（当月 30X 仓净亏损后
+# 本月不再升帆，下月重新武装）。
+# 2023-12→2026-11 连续复利（OKX VIP0 费率）实测：平均月收益 +49.9%，最差月 −38.0%，
+# 最大回撤 87.0%，连续复利 +9,382.75%（10,000 → 948,275 USDT）。
+# 1 分钟标记价强平核验：6 笔疑似全部安全（最差盈余 +1.06%）——VERIFIED，
+# 为本策略族强平核验通过的最高复利（复利更高的 40X 与高频 30X 变体全部被
+# 真实强平证伪，核验矩阵见 doc/neon-star-monthly-target-research.md §10）。
+# `ict-tide-plus` 为同名别名。
+MANFAN_PROFILE = "manfan"
+MANFAN_RULES = replace(
     STRUCTURAL_STOP_10X_RULES,
     monthly_loss_cut=Decimal("0.10"),
     monthly_cut_leverage=Decimal(1),
@@ -449,6 +451,8 @@ ICT_TIDE_PLUS_RULES = replace(
     monthly_win_leverage=Decimal(30),
     monthly_win_loss_rearm=True,
 )
+ICT_TIDE_PLUS_PROFILE = "ict-tide-plus"
+ICT_TIDE_PLUS_RULES = MANFAN_RULES
 # Neon Star：structural-stop-10x 基座 + 三层回撤防御 + 30X win 档杠杆。
 # 1）月度调度：月权益 −10%→1X 截断亏损月；+15%→30X 放大强势月；
 # 2）月内峰值回撤降档（monthly_giveback 50%）：win 段自峰值回吐 50% 即降回 1X，

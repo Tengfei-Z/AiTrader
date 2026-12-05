@@ -28,7 +28,7 @@ from .silver_bullet import (
     MONTHLY_RETENTION_RULES, KNOWN_DRAW_SOURCES, SESSION_FVG_RULES,
     STRUCTURAL_STOP_10X_LEVERAGE, STRUCTURAL_STOP_10X_PROFILE, STRUCTURAL_STOP_10X_RULES, STRUCTURAL_STOP_RULES,
     ICT_TIDE_PROFILE, ICT_TIDE_RULES,
-    ICT_TIDE_PLUS_PROFILE, ICT_TIDE_PLUS_RULES, NEON_STAR_GUARDED_PROFILE,
+    ICT_TIDE_PLUS_PROFILE, MANFAN_PROFILE, MANFAN_RULES, NEON_STAR_GUARDED_PROFILE,
     NEON_STAR_GUARDED_RULES, NEON_STAR_PROFILE, NEON_STAR_RULES,
     SWEEP_DRAW_RULES, SilverBulletReplay, SilverBulletRules, monthly_targets,
 )
@@ -76,7 +76,8 @@ SILVER_BULLET_PROFILES = {
     ICT_TIDE_PROFILE: ICT_TIDE_RULES,
     NEON_STAR_PROFILE: NEON_STAR_RULES,
     NEON_STAR_GUARDED_PROFILE: NEON_STAR_GUARDED_RULES,
-    ICT_TIDE_PLUS_PROFILE: ICT_TIDE_PLUS_RULES,
+    ICT_TIDE_PLUS_PROFILE: MANFAN_RULES,
+    MANFAN_PROFILE: MANFAN_RULES,
     "retention": MONTHLY_RETENTION_RULES,
     "growth": MONTHLY_GROWTH_RULES,
     "monthly": MONTHLY_PROTECTION_RULES,
@@ -1145,8 +1146,8 @@ def main() -> None:
     args = parser.parse_args()
     silver_rules = SILVER_BULLET_PROFILES[args.silver_bullet_profile]
     if args.silver_bullet_profile in (STRUCTURAL_STOP_10X_PROFILE, ICT_TIDE_PROFILE,
-                                     ICT_TIDE_PLUS_PROFILE, NEON_STAR_PROFILE,
-                                     NEON_STAR_GUARDED_PROFILE):
+                                     ICT_TIDE_PLUS_PROFILE, MANFAN_PROFILE,
+                                     NEON_STAR_PROFILE, NEON_STAR_GUARDED_PROFILE):
         if not args.silver_bullet or args.position_tiers is None:
             parser.error(f"{args.silver_bullet_profile} requires --silver-bullet and --position-tiers")
         leverage = args.cross_leverage

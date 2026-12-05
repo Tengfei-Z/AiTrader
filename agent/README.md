@@ -398,6 +398,50 @@ agent/.venv/bin/python -m agent.backtest \
 agent/.venv/bin/python log/verify_1m.py log/tidegate-final2 full
 ```
 
+## 满帆（Man Fan）· 强平核验通过的最高复利策略（2026-12-05）
+
+`manfan`（别名 `ict-tide-plus`）在 ict-tide 基座上以 **基座 7X + 满帆 30X** 运行，
+新增**满帆一击**（`monthly_win_loss_rearm`：当月 30X 仓净亏损平仓后当月不再升帆，
+下月重新武装——截断连续 30X 止损对闸门的瞬时穿透，2024-01 怪物月内
+峰值 102,221 → 谷底 46,156 的 −54.85% 即两笔连续 30X 止损所致）。
+
+### 与潮闸的差异
+
+| 层 | 潮闸（neon-star） | **满帆（manfan）** |
+| --- | --- | --- |
+| 基座杠杆 | 10X | **7X**（`--cross-leverage 7`） |
+| 杠杆调度 | −10%→1X+熔断，+15%→30X | −10%→1X，**+8%→30X**（无熔断） |
+| 月内峰值回撤降档 | 回吐 50%→1X | 无（由满帆一击承担该职责） |
+| 满帆一击 | 无 | **有**：win 仓净亏损 → 当月不再升帆 |
+| 账户级回撤降档 | −45%→1X / 75% 恢复 | 无 |
+
+### 验收结果（OKX BTC-USDT-SWAP，2023-12→2026-11，连续复利，2/5bps，`log/manfan-acceptance`）
+
+| 指标 | 潮闸+熔断 | **满帆（manfan）** |
+| --- | ---: | ---: |
+| 三年复利（10k 起） | +2,222% | **+9,382.75%（→948,275）** |
+| 平均月收益 | +68.1% | +49.9% |
+| 最差月 | −16.3% | −38.0% |
+| 最大回撤 | 54.8% | 87.0% |
+| 强平核验 | 安全 | **安全（6/6 笔，最差盈余 +1.06%）** |
+
+**定位**：满帆是本策略族**强平核验通过的最高复利**配置——复利更高的全部候选
+（40X 满帆、base10 高频 30X）均被 1 分钟标记价逐笔核验证伪（真实强平，单笔
+损失 ≈ 抵押金 93%），核验矩阵见 `doc/neon-star-monthly-target-research.md` §10。
+代价是回撤与最差月更深：按风险偏好三选一——潮闸·守（回撤优先，dd 46.85%）/
+潮闸（均衡，dd 54.8%）/ 满帆（收益优先，dd 87.0%）。
+
+### 复现
+
+```bash
+agent/.venv/bin/python -m agent.backtest \
+  --data log/ict-silver-bullet-monthly-2026-12-01/calendar-input \
+  --split 2026-01-01 --silver-bullet --silver-bullet-profile manfan --cross-leverage 7 \
+  --position-tiers log/ict-1x-capacity-2026-12-02/okx-cross-tiers-current.json \
+  --mark-4h log/ict-cross10-sweep-2026-12-01/okx-mark-4h.json \
+  --initial-equity 10000 --out log/manfan-acceptance
+```
+
 ## ICT Tide（潮汐）· 已封装的正式策略
 
 `ict-tide` 是本仓库当前唯一推荐上线的封装策略（profile 名 `ict-tide`），在
