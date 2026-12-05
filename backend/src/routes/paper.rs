@@ -10,7 +10,8 @@ use serde::{Deserialize, Serialize};
 use std::process::Command;
 
 /// 模拟盘工作目录（runner 的 state/events/monitor 留痕均在此）。
-const PAPER_DIR: &str = "log/ict-tide-paper";
+/// 以仓库根目录为基准解析，避免受启动时的工作目录影响。
+const PAPER_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../log/ict-tide-paper");
 /// launchd 服务标签。
 const LAUNCHD_LABEL: &str = "com.aitrader.ict-tide-runner";
 /// 合法策略档位（与 agent/scripts/ict_tide_paper.py 的 STRATEGY_PROFILES 对齐）。
@@ -110,7 +111,12 @@ async fn status() -> impl IntoResponse {
 /// GET /api/paper/events?limit=50
 async fn events(query: Query<PaperEventsQuery>) -> impl IntoResponse {
     let limit = query.limit.unwrap_or(50).min(500);
-    Json(serde_json::json!({ "code": "0", "data": tail_events(limit) }))
+    // 前端约定每个事件形如 { raw: {...} }，与 PaperEvent 结构一致
+    let events: Vec<PaperEvent> = tail_events(limit)
+        .into_iter()
+        .map(|raw| PaperEvent { raw })
+        .collect();
+    Json(serde_json::json!({ "code": "0", "data": events }))
 }
 
 /// GET /api/paper/strategy

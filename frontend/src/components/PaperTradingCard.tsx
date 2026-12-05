@@ -90,7 +90,8 @@ const PaperTradingCard = () => {
         dataSource={events ?? []}
         locale={{ emptyText: '暂无事件' }}
         renderItem={(item) => {
-          const raw = item.raw;
+          // 兼容裸事件与 { raw: {...} } 包装，避免脏数据导致整页崩溃
+          const raw = (item.raw ?? item) as Record<string, unknown>;
           const ts = Number(raw.ts_ms ?? 0);
           return (
             <List.Item style={{ padding: '4px 0' }}>
