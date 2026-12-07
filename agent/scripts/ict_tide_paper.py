@@ -36,6 +36,15 @@ from ..backtest.silver_bullet import (
 )
 from ..core.config import get_settings
 from ..core.okx_client import OKXClient
+
+# 国际链路不稳：读取 .env 的 PROXY_URL（本机代理），所有 OKX 请求走代理隧道。
+# httpx trust_env 默认开启，环境变量需在创建 client 前写入。
+from dotenv import load_dotenv as _load_dotenv
+_load_dotenv(Path(__file__).resolve().parents[2] / ".env")
+_proxy = os.environ.get("PROXY_URL") or os.environ.get("HTTPS_PROXY")
+if _proxy:
+    os.environ["HTTPS_PROXY"] = _proxy
+    os.environ["HTTP_PROXY"] = _proxy
 from .ict_tide_alert import alert as tide_alert
 
 BASE_URL = os.environ.get("OKX_BASE_URL", "https://www.okx.com")

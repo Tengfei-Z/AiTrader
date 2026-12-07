@@ -7,6 +7,8 @@ import hmac
 import json
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
+import os
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -25,6 +27,16 @@ class OKXClient:
 
     def __init__(self) -> None:
         self._settings = get_settings()
+        try:
+            from dotenv import load_dotenv
+            load_dotenv(Path(__file__).resolve().parents[2] / ".env")
+        except ImportError:
+            pass
+
+    def _okx_proxy(self) -> str | None:
+        """OKX 请求走 .env 的 PROXY_URL（国际链路不稳时经本机代理）。"""
+        proxy = os.environ.get("PROXY_URL") or os.environ.get("OKX_PROXY_URL")
+        return proxy or None
 
     async def _request(
         self,
@@ -81,7 +93,8 @@ class OKXClient:
         for attempt in range(1, total_attempts + 1):
             try:
                 async with async_http_client(
-                    base_url=str(self._settings.okx_base_url), timeout=15.0
+                    base_url=str(self._settings.okx_base_url), timeout=15.0,
+                    proxy=self._okx_proxy(),
                 ) as client:
                     response = await client.request(
                         method=method.upper(),
