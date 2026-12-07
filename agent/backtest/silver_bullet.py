@@ -432,24 +432,27 @@ ICT_TIDE_RULES = replace(
     monthly_win_leverage=Decimal(20),
     monthly_halt_after_loss_cut=True,
 )
-# 满帆（Man Fan）——本策略族的正式交付版，profile `manfan`。
-# 构成：structural-stop-10x 基座 + 基座 7X（CLI --cross-leverage 7）+ 满帆 30X
-#（月内浮盈 +8% 触发升帆）+ 亏损 −10% 降帆 1X + 满帆一击（当月 30X 仓净亏损后
-# 本月不再升帆，下月重新武装）。
-# 2023-12→2026-11 连续复利（OKX VIP0 费率）实测：平均月收益 +37.11%，最差月 −28.49%，
-# 最大回撤 87.0%，连续复利 +9,382.75%（10,000 → 948,275 USDT）。
-# 1 分钟标记价强平核验：6 笔疑似全部安全（最差盈余 +1.06%）——VERIFIED，
-# 为本策略族强平核验通过的最高复利（复利更高的 40X 与高频 30X 变体全部被
-# 真实强平证伪，核验矩阵见 doc/neon-star-monthly-target-research.md §10）。
-# `ict-tide-plus` 为同名别名。
+# 满帆（Man Fan）v2——本策略族的正式交付版，profile `manfan`。
+# 构成：structural-stop-10x 基座 + 基座 7X（CLI --cross-leverage 7）+ 满帆 22X
+#（月内浮盈 +8% 触发升帆）+ 亏损 −7% 降帆 1X 并当月熔断（不再开新仓）
+# + 满帆一击（当月 win 仓净亏损后本月不再升帆，下月重新武装）。
+# v2 改良（2026-12-07）：v1（−10% 降帆无熔断，win30）亏损月降帆后仍以 1X 失血
+#（月均 37~49 笔），并入熔断后开仓 1,346→524 笔；同时按 1 分钟标记价逐笔强平复核
+# 把满帆档从 30X 收敛到 22X——30X 在 v2 路径上 10/17 笔真实强平（强平边界是路径
+# 依赖的：v1 路径恰好避开插针分钟，v2 未避开），28X 6 笔强平，25X 通过但余量仅
+# +0.11%，22X 余量 +2.97% 为稳健选择。
+# 最终实测（log/manfan-v2-win22-acceptance）：三年复利 +25,455.67%
+#（10,000 → 2,555,567 USDT），平均月收益 +31.9%（中位数 −8.35%），最差月 −14.91%，
+# 最大回撤 75.94%，高费率 4/8bps 复利 +361.4%，1 分钟核验 VERIFIED。
 MANFAN_PROFILE = "manfan"
 MANFAN_RULES = replace(
     STRUCTURAL_STOP_10X_RULES,
-    monthly_loss_cut=Decimal("0.10"),
+    monthly_loss_cut=Decimal("0.07"),
     monthly_cut_leverage=Decimal(1),
     monthly_win_trigger=Decimal("0.08"),
-    monthly_win_leverage=Decimal(30),
+    monthly_win_leverage=Decimal(22),
     monthly_win_loss_rearm=True,
+    monthly_halt_after_loss_cut=True,
 )
 ICT_TIDE_PLUS_PROFILE = "ict-tide-plus"
 ICT_TIDE_PLUS_RULES = MANFAN_RULES

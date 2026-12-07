@@ -398,14 +398,55 @@ agent/.venv/bin/python -m agent.backtest \
 agent/.venv/bin/python log/verify_1m.py log/tidegate-final2 full
 ```
 
-## 满帆（Man Fan）· 强平核验通过的最高复利策略（2026-12-05）
+## 满帆（Man Fan）· 强平核验通过的最高复利策略（2026-12-05，v2 2026-12-07）
 
-`manfan`（别名 `ict-tide-plus`）在 ict-tide 基座上以 **基座 7X + 满帆 30X** 运行，
-新增**满帆一击**（`monthly_win_loss_rearm`：当月 30X 仓净亏损平仓后当月不再升帆，
+`manfan`（别名 `ict-tide-plus`）在 ict-tide 基座上以 **基座 7X + 满帆 22X** 运行，
+新增**满帆一击**（`monthly_win_loss_rearm`：当月 win 仓净亏损平仓后当月不再升帆，
 下月重新武装——截断连续 30X 止损对闸门的瞬时穿透，2024-01 怪物月内
-峰值 102,221 → 谷底 46,156 的 −54.85% 即两笔连续 30X 止损所致）。
+峰值 102,221 → 谷底 46,156 的 −54.85% 即两笔连续 30X 止损所致），
+并**并入月度熔断**（亏损 −7% 降帆 1X 且当月停开新仓，开仓 1,346→524 笔）。
 
 ### 与潮闸的差异
+
+| 层 | 潮闸（neon-star） | **满帆（manfan）** |
+| --- | --- | --- |
+| 基座杠杆 | 10X | **7X**（`--cross-leverage 7`） |
+| 杠杆调度 | −10%→1X+熔断，+15%→30X | **−7%→1X+熔断，+8%→22X** |
+| 月内峰值回撤降档 | 回吐 50%→1X | 无（由满帆一击承担该职责） |
+| 满帆一击 | 无 | **有**：win 仓净亏损 → 当月不再升帆 |
+| 账户级回撤降档 | −45%→1X / 75% 恢复 | 无 |
+
+### 验收结果（OKX BTC-USDT-SWAP，2023-12→2026-11，连续复利，2/5bps，`log/manfan-v2-win22-acceptance`）
+
+| 指标 | 潮闸+熔断 | **满帆（manfan v2）** |
+| --- | ---: | ---: |
+| 三年复利（10k 起） | +2,222% | **+25,455.67%（→2,555,567）** |
+| 平均月收益 | +68.1% | **+31.9%** |
+| 月收益中位数 | +0.6% | **−8.35%** |
+| 最差月 | −16.3% | **−14.91%** |
+| 最大回撤 | 54.8% | 75.94% |
+| 高费（4/8bps）复利 | +976% | **+361.4%（全窗口为正）** |
+| 强平核验 | 安全 | **安全（3/3 笔，最差盈余 +2.97%）** |
+
+**定位**：满帆是本策略族**强平核验通过的最高复利**配置——复利更高的全部候选
+（40X 满帆、base10 高频 30X、本策略 30X/28X 档）均被 1 分钟标记价逐笔核验证伪
+（真实强平，单笔损失 ≈ 抵押金 93%），核验矩阵见 `doc/neon-star-monthly-target-research.md` §10。
+**强平边界是路径依赖的**：同一档杠杆在不同路径/数据快照上的余量不同，
+任何实盘部署前必须在最新数据上重跑核验。按风险偏好三选一——
+潮闸·守（回撤优先，dd 46.85%）/ 潮闸（均衡，dd 54.8%）/ 满帆（收益优先，dd 75.9%）。
+
+### 复现
+
+```bash
+agent/.venv/bin/python -m agent.backtest \
+  --data log/ict-silver-bullet-monthly-2026-12-01/calendar-input \
+  --split 2026-01-01 --silver-bullet --silver-bullet-profile manfan --cross-leverage 7 \
+  --position-tiers log/ict-1x-capacity-2026-12-02/okx-cross-tiers-current.json \
+  --mark-4h log/ict-cross10-sweep-2026-12-01/okx-mark-4h.json \
+  --initial-equity 10000 --out log/manfan-v2-win22-acceptance
+```
+
+## 与潮闸的差异
 
 | 层 | 潮闸（neon-star） | **满帆（manfan）** |
 | --- | --- | --- |
