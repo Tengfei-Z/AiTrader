@@ -371,6 +371,21 @@ async def main() -> None:
             print(f"警告：无法读取账户模式（{error}），按净持仓处理", flush=True)
     mirror = TideMirror(okx, contract, place_orders=not args.no_orders, pos_mode=pos_mode,
                         mirror_start_ts=mirror_start_ts, profile=args.profile)
+    # 跨重启连续性：恢复上次纸面权益（连续复利不断裂）。
+    restored_equity = state.get("equity")
+    persisted_month = None
+    if restored_equity is not None and state.get("risk_month_start") is not None:
+        replay.cash = Decimal(str(restored_equity))
+        persisted_month = {
+            "risk_month_start": int(state["risk_month_start"]),
+            "month_opening_equity": state.get("month_opening_equity"),
+            "month_openings": int(state.get("month_openings", 0)),
+            "month_halted": bool(state.get("month_halted", False)),
+            "month_target_locked": bool(state.get("month_target_locked", False)),
+            "month_leverage_state": state.get("month_leverage_state"),
+            "month_peak_pnl": state.get("month_peak_pnl", "0"),
+        }
+        print(f"已恢复上次纸面权益 {restored_equity} USDT（月度状态一并恢复）", flush=True)
     if not args.no_orders:
         try:
             await okx.set_leverage(lever=str(base_lever), mgn_mode="cross", inst_id=INST_ID)
@@ -383,6 +398,7 @@ async def main() -> None:
     net_fail_count = 0          # 连续网络异常轮数
     outage_alerted = False      # 本轮中断是否已发过告警
     last_outage_alert_ms = 0    # 上次告警时间（30 分钟重复提醒）
+    month_restored = [False]    # 持久化月度状态是否已回填
 
     # 主循环：每轮拉取「预热窗（首轮）或自上次进度（后续）」的已确认分钟线，
     # 处理、镜像、持久化。重启时总是重建 21 天结构，仅对超出 last_bar_ms 的分钟启用。
@@ -417,6 +433,14 @@ async def main() -> None:
                         "execution_mode": execution_mode,
                         "base_leverage": str(base_lever),
                         "exposure": paper_exposure(replay),
+                        # 月度状态持久化：跨重启保持熔断/升帆/锁定与连续复利
+                        "risk_month_start": replay.risk_month_start,
+                        "month_opening_equity": str(replay.month_equity.get(replay.risk_month_start, "")),
+                        "month_openings": replay.month_openings,
+                        "month_halted": replay.month_halted,
+                        "month_target_locked": replay.month_target_locked,
+                        "month_leverage_state": replay.month_leverage_state,
+                        "month_peak_pnl": str(replay.month_peak_pnl),
                     }))
                     state_tmp.replace(STATE_PATH)
                     print(f"[{datetime.now(tz=UTC).isoformat()}] +{len(bars)} 分钟  权益 {equity}  "
@@ -431,6 +455,20 @@ async def main() -> None:
                         )
                     net_fail_count = 0
                     outage_alerted = False
+                    if persisted_month is not None and not month_restored[0]:
+                        rms = persisted_month["risk_month_start"]
+                        if replay.month_equity.get(rms) is None:
+                            replay.month_equity[rms] = Decimal(
+                                str(persisted_month["month_opening_equity"] or args.paper_equity))
+                        replay.risk_month_start = rms
+                        replay.month_openings = persisted_month["month_openings"]
+                        replay.month_halted = persisted_month["month_halted"]
+                        replay.month_target_locked = persisted_month["month_target_locked"]
+                        replay.month_leverage_state = persisted_month["month_leverage_state"]
+                        replay.month_peak_pnl = Decimal(str(persisted_month["month_peak_pnl"]))
+                        month_restored[0] = True
+                        print(f"月度状态已恢复（熔断={replay.month_halted} 升帆={replay.month_leverage_state} "
+                              f"当月开仓={replay.month_openings}）", flush=True)
             poll_begin = (last_ts + MINUTE) if last_ts is not None else warmup_begin
         except (httpx.HTTPError, OSError) as error:
             net_fail_count += 1
