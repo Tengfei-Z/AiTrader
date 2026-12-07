@@ -19,5 +19,10 @@
     <string>/Users/tengfei/ICTtrader/log/ict-tide-paper/net_monitor.out.log</string>
     <key>StandardErrorPath</key>
     <string>/Users/tengfei/ICTtrader/log/ict-tide-paper/net_monitor.err.log</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PYTHONPATH</key>
+        <string>/Users/tengfei/ICTtrader</string>
+    </dict>
 </dict>
 </plist>
