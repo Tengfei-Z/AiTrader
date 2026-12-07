@@ -1,13 +1,13 @@
 """网络状态持续监测（launchd 每 120 秒调用）。
 
-探测四类目标并分类：
+探测四类目标并分类（TUN 模式下所有探测即真实交易路径）：
   - baidu.com        国内对照（区分「全网断」与「仅国际断」）
   - www.okx.com      OKX 主域名
   - app.okx.com      OKX 备用域名
   - github.com       国际对照
 
 结果追加到 log/ict-tide-paper/net_monitor.log（JSONL），
-状态迁移（正常→国际断/全网断、恢复）触发系统通知 + 邮件；
+状态迁移（正常→阻断/断网、恢复）触发系统通知 + 邮件；
 持续故障期间每 30 分钟重复提醒（防刷屏）。
 """
 
@@ -38,10 +38,9 @@ RE_ALERT_SECONDS = 30 * 60
 
 
 def probe(url: str) -> bool:
-    """curl 探测（走系统网络栈，与 curl 手工验证口径一致）。"""
     result = subprocess.run(
-        ["curl", "-s", "-m", "6", "-o", "/dev/null", "-w", "%{http_code}", url],
-        capture_output=True, text=True, timeout=10,
+        ["curl", "-s", "-m", "8", "-o", "/dev/null", "-w", "%{http_code}", url],
+        capture_output=True, text=True, timeout=12,
     )
     return result.stdout.strip().startswith("2")
 
@@ -50,13 +49,12 @@ def classify() -> tuple[str, dict[str, bool]]:
     results = {name: probe(url) for name, url in PROBES.items()}
     if not results["domestic"]:
         state = "FULL_DOWN"          # 全网断（本机网络本身故障）
-    elif not (results["okx_primary"] or results["okx_fallback"]):
-        if results["intl_control"]:
-            state = "OKX_BLOCKED"    # 仅 OKX 不可达（域名被针对性阻断），国际链路正常
-        else:
-            state = "INTL_DOWN"      # 国际链路中断（含 OKX）
+    elif results["okx_primary"] or results["okx_fallback"]:
+        state = "OK"                 # TUN/代理隧道正常，OKX 可达：交易链路正常
+    elif results["intl_control"]:
+        state = "OKX_BLOCKED"        # 其他国际站点可达但 OKX 不可达（代理规则未覆盖/节点屏蔽 OKX）
     else:
-        state = "OK"
+        state = "INTL_DOWN"          # 国际链路中断（含 OKX）
     return state, results
 
 
@@ -90,14 +88,14 @@ def main() -> int:
     ) or (
         state != "OK" and last_state == state and now_ms - last_alert_ms >= RE_ALERT_SECONDS * 1000
     )
+    down_minutes = (now_ms - int(previous.get("down_since_ms") or now_ms)) / 60000
     if should_alert:
-        down_minutes = (now_ms - int(previous.get("down_since_ms") or now_ms)) / 60000
         if state == "FULL_DOWN":
             message = "本机网络完全中断（国内站点也不可达），检查网络连接。"
         elif state == "OKX_BLOCKED":
             message = (
-                "仅 OKX 域名不可达（国内/其他国际站点正常）——行情与开仓将中断，"
-                f"已持续约 {down_minutes:.0f} 分钟；请检查代理节点或切换网络出口，恢复后自动追平。"
+                "OKX 域名经当前网络不可达（其他国际站点正常）——行情与开仓将中断，"
+                f"已持续约 {down_minutes:.0f} 分钟；请检查代理规则是否覆盖 okx.com 或切换节点。"
             )
         else:
             message = (
@@ -105,13 +103,17 @@ def main() -> int:
                 f"已持续约 {down_minutes:.0f} 分钟；检查代理/国际网络，恢复后自动追平。"
             )
         alert(f"网络状态：{state}", message, email=True)
-    if state != "OK" and previous.get("state", "OK") == "OK":
+    if state != "OK" and last_state in ("OK", "unknown"):
         previous["down_since_ms"] = now_ms
     if state == "OK" and last_state != "OK":
         alert("网络已恢复", "OKX 行情链路恢复，runner 将自动追平错过的分钟线。", email=True)
         previous["down_since_ms"] = 0
-    previous.update({"state": state, "last_alert_ms": last_alert_ms if should_alert else previous.get("last_alert_ms", 0),
-                     "down_since_ms": previous.get("down_since_ms", 0), "last_probe_ms": now_ms})
+    previous.update({
+        "state": state,
+        "last_alert_ms": last_alert_ms if should_alert else previous.get("last_alert_ms", 0),
+        "down_since_ms": previous.get("down_since_ms", 0),
+        "last_probe_ms": now_ms,
+    })
     STATE_PATH.write_text(json.dumps(previous))
     return 0
 
