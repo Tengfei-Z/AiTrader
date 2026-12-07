@@ -45,6 +45,25 @@ class ICTTests(unittest.TestCase):
         self.assertEqual(signal.confirmed, self.time + 3 * FIVE)
         return signal
 
+    def test_daily_equity_includes_flat_days(self):
+        bars = [Bar(ts, 100, 100, 100, 100) for ts in range(0, 3 * DAY, MINUTE)]
+
+        def settle(bar, funding, *, flatten=False):
+            if bar.ts in (0, 2 * DAY):
+                self.replay.cash *= Decimal("1.3")
+
+        with patch.object(self.replay, "execute_minute", side_effect=settle):
+            stats = self.replay.run(bars, {}, 0, 0, 3 * DAY)
+        self.assertEqual(stats["utc_days_with_valid_return"], 3)
+        self.assertEqual(stats["average_daily_net_return"], Decimal("0.20"))
+
+    def test_daily_average_requires_full_coverage(self):
+        bars = [Bar(ts, 100, 100, 100, 100) for ts in range(DAY, 3 * DAY, MINUTE)]
+        stats = self.replay.run(bars, {}, 0, 0, 3 * DAY)
+        self.assertEqual(stats["full_utc_days"], 3)
+        self.assertEqual(stats["utc_days_with_valid_return"], 1)
+        self.assertIsNone(stats["average_daily_net_return"])
+
     def test_swing_available_only_after_two_right_bars(self):
         swings = Swings()
         for index, high in enumerate((8, 9, 12, 10)):

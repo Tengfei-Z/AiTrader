@@ -4,6 +4,7 @@ from collections import Counter
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
+from statistics import mean, median
 
 from .ict import (
     DAY, FIVE, FIFTEEN, H4, LONG, MINUTE, Aggregate, Bar, ICTStrategy, Rules, Signal, Swings,
@@ -581,6 +582,9 @@ class Replay:
         months = list(monthly_segments(start, end)) if self.track_monthly or self.cross_margin else []
         self.month_ends = {stop for _, _, stop, _ in months}
         self.month_equity = {start: self.initial}
+        day_open_at, day_open = start, self.initial
+        day_minutes = 0
+        daily_returns = []
         expected = warmup
         replay_minutes = 0
         for bar in bars:
@@ -594,6 +598,13 @@ class Replay:
             if enabled:
                 replay_minutes += 1
                 self.execute_minute(bar, funding.get(bar.ts), flatten=finalize and bool(months) and expected == end)
+                day_minutes += 1
+                if expected % DAY == 0:
+                    day_close = self.equity_at_close(bar.close)
+                    if day_minutes == DAY // MINUTE and day_open_at == expected - DAY and day_open > 0:
+                        daily_returns.append(day_close / day_open - 1)
+                    day_open_at, day_open = expected, day_close
+                    day_minutes = 0
 
             self.update_strategy(bar, enabled and (not finalize or not months or expected < end), busy_at_open)
 
@@ -606,6 +617,8 @@ class Replay:
         wins = sum(trade["net_pnl_usdt"] > 0 for trade in self.trades)
         closed_fees = sum(trade["entry_fee_usdt"] + trade["exit_fee_usdt"] for trade in self.trades)
         censored_fees = sum(event.get("realized_partial_fees_usdt", 0) for event in self.events)
+        full_days = max(0, end // DAY - (start + DAY - 1) // DAY)
+        valid_daily_returns = daily_returns if len(daily_returns) == full_days else []
         return {
             "start_ms": start, "end_exclusive_ms": end, "minutes": replay_minutes,
             "missing_minutes": (end - start) // MINUTE - replay_minutes,
@@ -617,6 +630,12 @@ class Replay:
             "initial_equity_usdt": self.initial, "ending_equity_usdt": self.cash,
             "net_pnl_usdt": pnl, "net_return": pnl / self.initial,
             "max_minute_close_drawdown": self.max_drawdown,
+            "full_utc_days": full_days,
+            "utc_days_with_valid_return": len(daily_returns),
+            "average_daily_net_return": mean(valid_daily_returns) if valid_daily_returns else None,
+            "median_daily_net_return": median(valid_daily_returns) if valid_daily_returns else None,
+            "best_daily_net_return": max(valid_daily_returns, default=None),
+            "worst_daily_net_return": min(valid_daily_returns, default=None),
             "total_fees_usdt": closed_fees + censored_fees,
             "total_funding_usdt": sum(trade["funding_usdt"] for trade in self.trades),
             "event_counts": dict(sorted(self.counts.items())),

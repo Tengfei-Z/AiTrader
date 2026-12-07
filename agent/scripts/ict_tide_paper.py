@@ -1,6 +1,6 @@
 """ICT Tide 实时模拟盘 runner。
 
-用 OKX 已确认 1 分钟 K 线驱动常驻 SilverBulletReplay（ict-tide 规则），
+用 OKX 已确认 1 分钟 K 线驱动常驻 SilverBulletReplay（默认满帆规则），
 把策略事件镜像到 OKX 模拟盘（OKX_USE_SIMULATED=true，需在 .env 配置模拟盘 API）：
 - fvg.order_placed   -> Post Only 限价挂单 + 独立止损触发单（reduce-only）
 - order_cancelled.*  -> 撤销挂单
@@ -24,6 +24,7 @@ import asyncio
 from datetime import UTC, datetime
 from decimal import Decimal
 import json
+import os
 from pathlib import Path
 
 import httpx
@@ -35,8 +36,16 @@ from ..backtest.silver_bullet import (
 )
 from ..core.config import get_settings
 from ..core.okx_client import OKXClient
+from .ict_tide_alert import alert as tide_alert
 
-BASE_URL = "https://www.okx.com"
+BASE_URL = os.environ.get("OKX_BASE_URL", "https://www.okx.com")
+# OKX 官方备用域名：主域名不可达时自动切换（行情接口无需鉴权，域名间数据一致）。
+FALLBACK_URLS = [
+    BASE_URL,
+    "https://aws.okx.com",
+    "https://www.okx.cn",
+    "https://app.okx.com",
+]
 STATE_PATH = Path("log/ict-tide-paper/state.json")
 EVENT_LOG = Path("log/ict-tide-paper/events.jsonl")
 INST_ID = "BTC-USDT-SWAP"
@@ -51,14 +60,24 @@ def iso(ms: int) -> str:
 
 
 async def fetch_confirmed_candles(client: httpx.AsyncClient, begin: int) -> list[list]:
-    """自 begin（含）至今的全部已确认 1 分钟 K 线，升序。"""
+    """自 begin（含）至今的全部已确认 1 分钟 K 线，升序。主域名失败自动切换备用域名。"""
     rows: dict[int, list] = {}
     cursor = utc_ms() + MINUTE
+    domains = list(dict.fromkeys(FALLBACK_URLS))
     while cursor > begin and len(rows) < 60_000:
-        response = (await client.get("/api/v5/market/history-candles", params={
-            "instId": INST_ID, "bar": "1m", "limit": 300, "after": cursor,
-        })).json()
-        page = response.get("data") or []
+        page = None
+        for domain in domains:
+            try:
+                response = (await client.get(f"{domain}/api/v5/market/history-candles", params={
+                    "instId": INST_ID, "bar": "1m", "limit": 300, "after": cursor,
+                }, timeout=8)).json()
+            except (httpx.HTTPError, OSError):
+                continue
+            if response.get("code") == "0" and response.get("data"):
+                page = response["data"]
+                break
+        if not page:
+            break
         if not page:
             break
         oldest = min(int(row[0]) for row in page)
@@ -82,6 +101,23 @@ def ticks_to_price(ticks: int, tick_sz: Decimal) -> str:
     return format((Decimal(ticks) * tick_sz).normalize(), "f")
 
 
+def paper_exposure(replay: SilverBulletReplay) -> dict:
+    position = replay.position
+    order = position.order if position is not None else replay.order
+    if order is None:
+        return {"kind": "flat"}
+    signal = order.signal
+    tick = replay.contract.tick
+    return {
+        "kind": "position" if position is not None else "order",
+        "side": "long" if signal.setup.side == 1 else "short",
+        "contracts": str(position.remaining if position is not None else order.quantity),
+        "entry_price": ticks_to_price(signal.entry, tick),
+        "stop_price": ticks_to_price(position.stop if position is not None else signal.setup.stop, tick),
+        "target_price": ticks_to_price(position.target if position is not None else order.initial_target, tick),
+    }
+
+
 class TideMirror:
     """把 replay 事件镜像到 OKX 模拟盘。"""
 
@@ -102,6 +138,7 @@ class TideMirror:
 
     def record(self, payload: dict) -> None:
         payload["ts_ms"] = utc_ms()
+        payload["profile"] = self.profile
         line = json.dumps(payload, ensure_ascii=False, default=str)
         self.log.write(line + "\n")
         self.log.flush()
@@ -209,8 +246,9 @@ class TideMirror:
                 body["posSide"] = pos_side
             self.demo_order_id = await self._place(body)
             self.pending = event["time_ms"]
-            self.record({"mirror": "entry_order", "signal_ms": event["time_ms"],
+            self.record({"mirror": "entry_order", "signal_ms": event["time_ms"], "side": event["side"],
                          "ordId": self.demo_order_id, "px": entry_px, "sz": str(contracts),
+                         "paper_contracts": str(event["contracts"]),
                          "stop_ticks": event["stop_ticks"], "target_ticks": event.get("target_ticks")})
         elif kind == "order_cancelled" and self.pending == event.get("signal_ms"):
             await self._cancel_order()
@@ -231,6 +269,8 @@ class TideMirror:
         elif kind == "leverage_scaled":
             self.record({"mirror": "leverage_scaled", "reason": reason,
                          "leverage": str(event.get("leverage", ""))})
+        elif kind in ("win_leverage_disarmed", "month_locked", "month_halted"):
+            self.record({"mirror": kind, "reason": reason})
         elif kind == "position_censored":
             await self._cancel_order()
             await self._cancel_sl()
@@ -299,6 +339,9 @@ async def main() -> None:
                                 cross_margin=margin)
 
     settings = get_settings()
+    execution_mode = "paper" if args.no_orders else "demo" if settings.okx_use_simulated else "live"
+    runner_pid = os.getpid()
+    state_tmp = STATE_PATH.with_suffix(f".{runner_pid}.tmp")
     print(f"OKX simulated={settings.okx_use_simulated} orders={'OFF(试运行)' if args.no_orders else 'ON'}",
           flush=True)
     # 服务启动系统通知（launchd 启动/重启时用户可见）。
@@ -328,6 +371,10 @@ async def main() -> None:
             mirror.record({"mirror": "set_leverage_failed", "error": str(error)})
             print(f"警告：模拟盘杠杆设置失败（{error}）；继续以纸面模式运行", flush=True)
 
+    net_fail_count = 0          # 连续网络异常轮数
+    outage_alerted = False      # 本轮中断是否已发过告警
+    last_outage_alert_ms = 0    # 上次告警时间（30 分钟重复提醒）
+
     # 主循环：每轮拉取「预热窗（首轮）或自上次进度（后续）」的已确认分钟线，
     # 处理、镜像、持久化。重启时总是重建 21 天结构，仅对超出 last_bar_ms 的分钟启用。
     # 网络异常不终止 runner（下一轮重试）；启动前发生的历史事件不镜像下单。
@@ -352,13 +399,46 @@ async def main() -> None:
                     await mirror.handle_events(replay, start_index)
                     last_ts = bars[-1].ts
                     equity = replay.equity_at_close(bars[-1].close)
-                    STATE_PATH.write_text(json.dumps({"last_bar_ms": last_ts, "equity": str(equity)},
-                                                     default=str))
+                    state_tmp.write_text(json.dumps({
+                        "last_bar_ms": last_ts,
+                        "equity": str(equity),
+                        "snapshot_ms": utc_ms(),
+                        "runner_pid": runner_pid,
+                        "profile": args.profile,
+                        "execution_mode": execution_mode,
+                        "base_leverage": str(base_lever),
+                        "exposure": paper_exposure(replay),
+                    }))
+                    state_tmp.replace(STATE_PATH)
                     print(f"[{datetime.now(tz=UTC).isoformat()}] +{len(bars)} 分钟  权益 {equity}  "
                           f"持仓 {'OPEN' if replay.position else 'flat'}  "
                           f"挂单 {'PENDING' if replay.order else '-'}", flush=True)
+                    if outage_alerted:
+                        tide_alert(
+                            "行情已恢复",
+                            f"OKX 行情恢复并追平至 {datetime.fromtimestamp(last_ts / 1000, tz=UTC).isoformat()}，"
+                            f"共断网 {net_fail_count} 轮；错过窗口的信号已按过期跳过。",
+                            email=True,
+                        )
+                    net_fail_count = 0
+                    outage_alerted = False
             poll_begin = (last_ts + MINUTE) if last_ts is not None else warmup_begin
         except (httpx.HTTPError, OSError) as error:
+            net_fail_count += 1
+            now_ms = utc_ms()
+            should_alert = net_fail_count >= 3 and (
+                not outage_alerted or now_ms - last_outage_alert_ms >= 30 * 60 * 1000
+            )
+            if should_alert:
+                minutes = net_fail_count * (args.poll_seconds / 60)
+                tide_alert(
+                    "行情中断",
+                    f"runner 已连续 {net_fail_count} 轮（约 {minutes:.0f} 分钟）无法获取 OKX 行情，"
+                    f"期间窗口将错过；网络恢复后自动追平。最近错误：{str(error)[:120]}",
+                    email=True,
+                )
+                outage_alerted = True
+                last_outage_alert_ms = now_ms
             print(f"[{datetime.now(tz=UTC).isoformat()}] 网络异常，下轮重试: {error}", flush=True)
             poll_begin = (last_ts + MINUTE) if last_ts is not None else warmup_begin
         # 策略切换自检：desired_profile.json 与当前档位不一致时自退，launchd 秒级拉起新策略。

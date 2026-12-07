@@ -7,13 +7,16 @@ use axum::{
     Router,
 };
 use serde::{Deserialize, Serialize};
-use std::process::Command;
+use std::{
+    collections::VecDeque,
+    fs::File,
+    io::{BufRead, BufReader},
+};
+use tokio::process::Command;
 
 /// 模拟盘工作目录（runner 的 state/events/monitor 留痕均在此）。
 /// 以仓库根目录为基准解析，避免受启动时的工作目录影响。
 const PAPER_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../log/ict-tide-paper");
-/// launchd 服务标签。
-const LAUNCHD_LABEL: &str = "com.aitrader.ict-tide-runner";
 /// 合法策略档位（与 agent/scripts/ict_tide_paper.py 的 STRATEGY_PROFILES 对齐）。
 const PROFILES: [&str; 3] = ["ict-tide", "manfan", "neon-star-guarded"];
 
@@ -23,19 +26,37 @@ pub struct PaperStatus {
     pub runner_alive: bool,
     /// 策略档位（期望值，来自 desired_profile.json）
     pub profile: String,
+    pub active_profile: Option<String>,
     /// 最后处理的分钟线时间（ms）
     pub last_bar_ms: Option<u64>,
     /// 纸面权益（USDT）
     pub paper_equity: Option<f64>,
     /// 最近一次快照时间（ms）
     pub snapshot_ms: Option<u64>,
-    /// 最近事件条数
+    pub snapshot_profile: Option<String>,
+    pub execution_mode: Option<String>,
+    pub base_leverage: Option<String>,
+    pub exposure: Option<serde_json::Value>,
+    /// 累计事件条数，保留给已有调用方。
     pub event_count: u64,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct PaperSnapshot {
+    last_bar_ms: Option<u64>,
+    equity: Option<String>,
+    snapshot_ms: Option<u64>,
+    runner_pid: Option<u32>,
+    profile: Option<String>,
+    execution_mode: Option<String>,
+    base_leverage: Option<String>,
+    exposure: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct PaperEventsQuery {
     pub limit: Option<usize>,
+    pub profile: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -48,12 +69,20 @@ pub struct SelectStrategyRequest {
     pub profile: String,
 }
 
-async fn runner_alive() -> bool {
+async fn runner_pids() -> Vec<u32> {
     Command::new("pgrep")
-        .args(["-f", "agent.scripts.ict_tide_paper"])
+        .args(["-f", r"(^| )-m agent\.scripts\.ict_tide_paper( |$)"])
         .output()
-        .map(|output| output.status.success())
-        .unwrap_or(false)
+        .await
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| {
+            String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .filter_map(|line| line.parse().ok())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn read_json_file(path: &str) -> Option<serde_json::Value> {
@@ -66,44 +95,70 @@ fn desired_profile() -> String {
         .and_then(|value| {
             value
                 .get("profile")
-                .and_then(|profile| profile.as_str().map(str::to_string))
+                .and_then(|profile| profile.as_str())
+                .filter(|profile| PROFILES.contains(profile))
+                .map(str::to_string)
         })
         .unwrap_or_else(|| "manfan".to_string())
 }
 
-fn tail_events(limit: usize) -> Vec<serde_json::Value> {
-    let content = match std::fs::read_to_string(format!("{PAPER_DIR}/events.jsonl")) {
-        Ok(content) => content,
-        Err(_) => return Vec::new(),
-    };
-    let lines: Vec<&str> = content.lines().filter(|line| !line.trim().is_empty()).collect();
-    let start = lines.len().saturating_sub(limit);
-    lines[start..]
-        .iter()
-        .filter_map(|line| serde_json::from_str(line).ok())
-        .collect()
+fn event_log() -> impl Iterator<Item = serde_json::Value> {
+    File::open(format!("{PAPER_DIR}/events.jsonl"))
+        .into_iter()
+        .flat_map(|file| BufReader::new(file).lines().map_while(Result::ok))
+        .filter_map(|line| serde_json::from_str(&line).ok())
+}
+
+fn tail_events(
+    records: impl Iterator<Item = serde_json::Value>,
+    limit: usize,
+    profile: Option<&str>,
+) -> Vec<PaperEvent> {
+    let mut tail = VecDeque::with_capacity(limit);
+    if limit == 0 {
+        return Vec::new();
+    }
+    for raw in records {
+        if let Some(profile) = profile {
+            if raw.get("profile").and_then(|v| v.as_str()) != Some(profile)
+                || matches!(
+                    raw.get("mirror").and_then(|v| v.as_str()),
+                    Some("set_leverage" | "stale_skipped")
+                )
+            {
+                continue;
+            }
+        }
+        if tail.len() == limit {
+            tail.pop_front();
+        }
+        tail.push_back(PaperEvent { raw });
+    }
+    tail.into()
 }
 
 /// GET /api/paper/status
 async fn status() -> impl IntoResponse {
-    let state = read_json_file(&format!("{PAPER_DIR}/state.json"));
-    let (last_bar_ms, paper_equity) = match &state {
-        Some(value) => (
-            value.get("last_bar_ms").and_then(|v| v.as_u64()),
-            value
-                .get("equity")
-                .and_then(|v| v.as_str())
-                .and_then(|text| text.parse::<f64>().ok()),
-        ),
-        None => (None, None),
-    };
+    let pids = runner_pids().await;
+    let snapshot: PaperSnapshot = read_json_file(&format!("{PAPER_DIR}/state.json"))
+        .and_then(|value| serde_json::from_value(value).ok())
+        .unwrap_or_default();
+    let active_profile = snapshot
+        .runner_pid
+        .filter(|pid| pids.contains(pid))
+        .and(snapshot.profile.clone());
     let status = PaperStatus {
-        runner_alive: runner_alive().await,
+        runner_alive: !pids.is_empty(),
         profile: desired_profile(),
-        last_bar_ms,
-        paper_equity,
-        snapshot_ms: None,
-        event_count: tail_events(usize::MAX).len() as u64,
+        active_profile,
+        last_bar_ms: snapshot.last_bar_ms,
+        paper_equity: snapshot.equity.and_then(|text| text.parse().ok()),
+        snapshot_ms: snapshot.snapshot_ms,
+        snapshot_profile: snapshot.profile,
+        execution_mode: snapshot.execution_mode,
+        base_leverage: snapshot.base_leverage,
+        exposure: snapshot.exposure,
+        event_count: event_log().count() as u64,
     };
     Json(serde_json::json!({ "code": "0", "data": status }))
 }
@@ -111,11 +166,7 @@ async fn status() -> impl IntoResponse {
 /// GET /api/paper/events?limit=50
 async fn events(query: Query<PaperEventsQuery>) -> impl IntoResponse {
     let limit = query.limit.unwrap_or(50).min(500);
-    // 前端约定每个事件形如 { raw: {...} }，与 PaperEvent 结构一致
-    let events: Vec<PaperEvent> = tail_events(limit)
-        .into_iter()
-        .map(|raw| PaperEvent { raw })
-        .collect();
+    let events = tail_events(event_log(), limit, query.profile.as_deref());
     Json(serde_json::json!({ "code": "0", "data": events }))
 }
 
@@ -124,7 +175,7 @@ async fn get_strategy() -> impl IntoResponse {
     Json(serde_json::json!({ "code": "0", "data": { "profile": desired_profile() } }))
 }
 
-/// POST /api/paper/strategy —— 切换策略：写入期望档位并重启 launchd runner。
+/// POST /api/paper/strategy —— 写入期望档位，runner 自检后由 launchd 重启。
 async fn select_strategy(
     Json(payload): Json<SelectStrategyRequest>,
 ) -> Result<impl IntoResponse, (axum::http::StatusCode, Json<serde_json::Value>)> {
@@ -166,4 +217,42 @@ pub fn router() -> Router<crate::AppState> {
         .route("/events", get(events))
         .route("/strategy", get(get_strategy))
         .route("/strategy", post(select_strategy))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn legacy_snapshot_keeps_equity_and_minute_progress() {
+        let snapshot: PaperSnapshot = serde_json::from_value(json!({
+            "last_bar_ms": 1796463000000_u64,
+            "equity": "10000"
+        }))
+        .unwrap();
+
+        assert_eq!(snapshot.last_bar_ms, Some(1796463000000));
+        assert_eq!(snapshot.equity.as_deref(), Some("10000"));
+        assert!(snapshot.profile.is_none());
+        assert!(snapshot.exposure.is_none());
+    }
+
+    #[test]
+    fn profile_filter_precedes_event_limit() {
+        let records = [
+            json!({ "profile": "manfan", "mirror": "entry_filled" }),
+            json!({ "profile": "ict-tide", "mirror": "exit" }),
+            json!({ "mirror": "entry_order" }),
+            json!({ "profile": "manfan", "mirror": "set_leverage" }),
+        ];
+
+        let scoped = tail_events(records.clone().into_iter(), 1, Some("manfan"));
+        assert_eq!(scoped.len(), 1);
+        assert_eq!(scoped[0].raw["mirror"], "entry_filled");
+
+        let all = tail_events(records.into_iter(), 1, None);
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].raw["mirror"], "set_leverage");
+    }
 }

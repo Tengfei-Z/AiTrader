@@ -48,6 +48,20 @@ def save_state(state: str) -> None:
     }))
 
 
+def data_lag_minutes() -> float | None:
+    """runner 进度落后当前时间的分钟数（行情停滞检测）。"""
+    state_path = Path("log/ict-tide-paper/state.json")
+    if not state_path.exists():
+        return None
+    try:
+        last_bar = json.loads(state_path.read_text()).get("last_bar_ms")
+        if not last_bar:
+            return None
+        return (datetime.now(tz=timezone.utc).timestamp() * 1000 - last_bar) / 60000
+    except (json.JSONDecodeError, OSError):
+        return None
+
+
 def main() -> int:
     previous = load_state()
     alive = runner_alive()
@@ -68,6 +82,31 @@ def main() -> int:
             f"ICT Tide runner 当前状态：{'运行中' if alive else '已停止'}。",
             email=False,
         )
+    # 行情停滞检测：进程活着但数据落后超 5 分钟（网络中断/进程假死）。
+    lag = data_lag_minutes() if alive else None
+    stale = lag is not None and lag > 5
+    stale_state = load_state()
+    if stale:
+        last_alert_ts = 0
+        try:
+            last_alert_ts = int(json.loads(stale_state).get("stale_alert_ms", 0))
+        except (json.JSONDecodeError, OSError, ValueError):
+            pass
+        now_ms = datetime.now(tz=timezone.utc).timestamp() * 1000
+        if now_ms - last_alert_ts >= 30 * 60 * 1000:
+            alert(
+                "行情停滞",
+                f"runner 进程存活但行情已落后 {lag:.0f} 分钟（可能为网络中断），"
+                "期间窗口将错过；恢复后自动追平。",
+                email=True,
+            )
+            STATE_PATH.write_text(json.dumps({
+                "state": current,
+                "ts": datetime.now(tz=timezone.utc).isoformat(),
+                "stale_alert_ms": int(now_ms),
+            }))
+    elif not stale and lag is not None and '"stale_alert_ms"' in json.dumps(stale_state):
+        alert("行情已恢复", f"行情追平（落后 {lag:.1f} 分钟），停滞告警解除。", email=True)
     save_state(current)
     return 0
 
