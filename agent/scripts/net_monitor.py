@@ -1,14 +1,14 @@
 """网络状态持续监测（launchd 每 120 秒调用）。
 
-探测四类目标并分类（TUN 模式下所有探测即真实交易路径）：
-  - baidu.com        国内对照（区分「全网断」与「仅国际断」）
-  - www.okx.com      OKX 主域名
-  - app.okx.com      OKX 备用域名
-  - github.com       国际对照
+以 runner 的真实路径为准：OKX 探测经本机代理（PROXY_URL/127.0.0.1:7890）。
+分类：
+  OK            经代理可达 OKX——交易链路正常
+  PROXY_DOWN    代理隧道断（经代理连 google 也失败）
+  OKX_BLOCKED_AT_NODE  代理隧道通但 OKX 不可达（节点屏蔽 OKX / OKX 限制节点出口）
+  FULL_DOWN     国内站点也不可达（本机网络本身故障）
 
 结果追加到 log/ict-tide-paper/net_monitor.log（JSONL），
-状态迁移（正常→阻断/断网、恢复）触发系统通知 + 邮件；
-持续故障期间每 30 分钟重复提醒（防刷屏）。
+状态迁移触发系统通知 + 邮件；持续故障每 30 分钟重复提醒。
 """
 
 from __future__ import annotations
@@ -28,33 +28,36 @@ STATE_DIR = Path("log/ict-tide-paper")
 LOG_PATH = STATE_DIR / "net_monitor.log"
 STATE_PATH = STATE_DIR / "net_monitor.json"
 
-PROBES = {
-    "domestic": "https://www.baidu.com",
-    "okx_primary": "https://www.okx.com/api/v5/public/time",
-    "okx_fallback": "https://app.okx.com/api/v5/public/time",
-    "intl_control": "https://www.cloudflare.com/cdn-cgi/trace",
-}
+PROXY = "http://127.0.0.1:7890"
+OKX_TIME = "https://www.okx.com/api/v5/public/time"
+DOMESTIC = "https://www.baidu.com"
+INTL_CONTROL = "https://www.google.com"
 RE_ALERT_SECONDS = 30 * 60
 
 
-def probe(url: str) -> bool:
-    result = subprocess.run(
-        ["curl", "-s", "-m", "8", "-o", "/dev/null", "-w", "%{http_code}", url],
-        capture_output=True, text=True, timeout=12,
-    )
+def probe(url: str, via_proxy: bool = False) -> bool:
+    cmd = ["curl", "-s", "-m", "8", "-o", "/dev/null", "-w", "%{http_code}"]
+    if via_proxy:
+        cmd += ["-x", PROXY]
+    cmd.append(url)
+    result = subprocess.run(cmd, capture_output=True, text=True, timeout=12)
     return result.stdout.strip().startswith("2")
 
 
 def classify() -> tuple[str, dict[str, bool]]:
-    results = {name: probe(url) for name, url in PROBES.items()}
+    results = {
+        "domestic": probe(DOMESTIC),
+        "okx_via_proxy": probe(OKX_TIME, via_proxy=True),
+        "intl_via_proxy": probe(INTL_CONTROL, via_proxy=True),
+    }
     if not results["domestic"]:
-        state = "FULL_DOWN"          # 全网断（本机网络本身故障）
-    elif results["okx_primary"] or results["okx_fallback"]:
-        state = "OK"                 # TUN/代理隧道正常，OKX 可达：交易链路正常
-    elif results["intl_control"]:
-        state = "OKX_BLOCKED"        # 其他国际站点可达但 OKX 不可达（代理规则未覆盖/节点屏蔽 OKX）
+        state = "FULL_DOWN"
+    elif results["okx_via_proxy"]:
+        state = "OK"
+    elif results["intl_via_proxy"]:
+        state = "OKX_BLOCKED_AT_NODE"   # 隧道通，但该节点出口无法访问 OKX
     else:
-        state = "INTL_DOWN"          # 国际链路中断（含 OKX）
+        state = "PROXY_DOWN"            # 代理隧道整体不通
     return state, results
 
 
@@ -92,21 +95,21 @@ def main() -> int:
     if should_alert:
         if state == "FULL_DOWN":
             message = "本机网络完全中断（国内站点也不可达），检查网络连接。"
-        elif state == "OKX_BLOCKED":
+        elif state == "PROXY_DOWN":
             message = (
-                "OKX 域名经当前网络不可达（其他国际站点正常）——行情与开仓将中断，"
-                f"已持续约 {down_minutes:.0f} 分钟；请检查代理规则是否覆盖 okx.com 或切换节点。"
+                "代理隧道不通（经代理连 google 也失败）——行情与开仓将中断，"
+                f"已持续约 {down_minutes:.0f} 分钟；请检查代理客户端是否运行、节点是否可用。"
             )
         else:
             message = (
-                "国际链路中断（含 OKX）——行情与开仓将中断，"
-                f"已持续约 {down_minutes:.0f} 分钟；检查代理/国际网络，恢复后自动追平。"
+                "代理节点无法访问 OKX（隧道通但 OKX 被节点出口屏蔽）——行情与开仓将中断，"
+                f"已持续约 {down_minutes:.0f} 分钟；请更换代理节点或节点配置。"
             )
         alert(f"网络状态：{state}", message, email=True)
     if state != "OK" and last_state in ("OK", "unknown"):
         previous["down_since_ms"] = now_ms
     if state == "OK" and last_state != "OK":
-        alert("网络已恢复", "OKX 行情链路恢复，runner 将自动追平错过的分钟线。", email=True)
+        alert("网络已恢复", "OKX 行情链路（经代理）恢复，runner 将自动追平错过的分钟线。", email=True)
         previous["down_since_ms"] = 0
     previous.update({
         "state": state,
