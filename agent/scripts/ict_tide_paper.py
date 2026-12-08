@@ -107,7 +107,7 @@ async def fetch_confirmed_candles(client: httpx.AsyncClient, begin: int) -> list
     result = await try_domains(client)
     if result is None or len(result) == 0:
         # 代理路径全失败 → 直连重试（绕过 HTTPS_PROXY，TUN 模式下透明接管）
-        async with httpx.AsyncClient(base_url=None, timeout=12, headers={"User-Agent": "Mozilla/5.0"},
+        async with httpx.AsyncClient(timeout=12, headers={"User-Agent": "Mozilla/5.0"},
                                      trust_env=False) as direct:
             result = await try_domains(direct)
     return [result[ts] for ts in sorted(result)] if result else []
