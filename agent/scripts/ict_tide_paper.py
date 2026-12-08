@@ -69,35 +69,48 @@ def iso(ms: int) -> str:
 
 
 async def fetch_confirmed_candles(client: httpx.AsyncClient, begin: int) -> list[list]:
-    """自 begin（含）至今的全部已确认 1 分钟 K 线，升序。主域名失败自动切换备用域名。"""
+    """自 begin（含）至今的全部已确认 1 分钟 K 线，升序。
+
+    路径容灾：代理客户端的 4 个域名全部失败后，自动改用直连重试一轮
+    （TUN 模式下直连流量会被透明接管；系统代理模式下直连 OKX 不可达则留待下轮）。
+    """
     rows: dict[int, list] = {}
     cursor = utc_ms() + MINUTE
     domains = list(dict.fromkeys(FALLBACK_URLS))
-    while cursor > begin and len(rows) < 60_000:
-        page = None
-        for domain in domains:
-            try:
-                response = (await client.get(f"{domain}/api/v5/market/history-candles", params={
-                    "instId": INST_ID, "bar": "1m", "limit": 300, "after": cursor,
-                }, timeout=8)).json()
-            except (httpx.HTTPError, OSError):
-                continue
-            if response.get("code") == "0" and response.get("data"):
-                page = response["data"]
-                break
-        if not page:
-            break
-        if not page:
-            break
-        oldest = min(int(row[0]) for row in page)
-        if oldest >= cursor:
-            break
-        for row in page:
-            ts = int(row[0])
-            if begin <= ts < cursor and row[-1] == "1":
-                rows[ts] = row
-        cursor = oldest
-    return [rows[ts] for ts in sorted(rows)]
+
+    async def try_domains(http: httpx.AsyncClient) -> list | None:
+        nonlocal cursor
+        while cursor > begin and len(rows) < 60_000:
+            page = None
+            for domain in domains:
+                try:
+                    response = (await http.get(f"{domain}/api/v5/market/history-candles", params={
+                        "instId": INST_ID, "bar": "1m", "limit": 300, "after": cursor,
+                    }, timeout=8)).json()
+                except (httpx.HTTPError, OSError):
+                    continue
+                if response.get("code") == "0" and response.get("data"):
+                    page = response["data"]
+                    break
+            if not page:
+                return None
+            for row in page:
+                ts = int(row[0])
+                if begin <= ts < cursor and row[-1] == "1":
+                    rows[ts] = row
+            oldest = min(int(row[0]) for row in page)
+            if oldest >= cursor:
+                return None
+            cursor = oldest
+        return rows
+
+    result = await try_domains(client)
+    if result is None or len(result) == 0:
+        # 代理路径全失败 → 直连重试（绕过 HTTPS_PROXY，TUN 模式下透明接管）
+        async with httpx.AsyncClient(base_url=None, timeout=12, headers={"User-Agent": "Mozilla/5.0"},
+                                     trust_env=False) as direct:
+            result = await try_domains(direct)
+    return [result[ts] for ts in sorted(result)] if result else []
 
 
 def bar_from_row(row: list, tick: Decimal) -> Bar:

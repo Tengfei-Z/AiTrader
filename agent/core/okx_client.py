@@ -34,9 +34,21 @@ class OKXClient:
             pass
 
     def _okx_proxy(self) -> str | None:
-        """OKX 请求走 .env 的 PROXY_URL（国际链路不稳时经本机代理）。"""
+        """OKX 请求走 .env 的 PROXY_URL；代理端口不可达时返回 None 直连
+        （TUN 模式下直连流量会被透明接管，两种代理模式均兼容）。"""
         proxy = os.environ.get("PROXY_URL") or os.environ.get("OKX_PROXY_URL")
-        return proxy or None
+        if not proxy:
+            return None
+        try:
+            from urllib.parse import urlparse
+            parsed = urlparse(proxy)
+            host = parsed.hostname or "127.0.0.1"
+            port = parsed.port or 7890
+            import socket
+            socket.create_connection((host, port), timeout=1.5).close()
+            return proxy
+        except OSError:
+            return None  # 代理端口不可达 → 直连（TUN 透明接管）
 
     async def _request(
         self,
