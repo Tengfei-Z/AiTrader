@@ -409,9 +409,12 @@ async def main() -> None:
             print(f"警告：模拟盘杠杆设置失败（{error}）；继续以纸面模式运行", flush=True)
 
     net_fail_count = 0          # 连续网络异常轮数
-    outage_alerted = False      # 本轮中断是否已发过告警
+    outage_start_ms = 0         # 本次网络异常开始时刻
+    outage_alerted = False      # 本次中断是否已发过告警
     last_outage_alert_ms = 0    # 上次告警时间（30 分钟重复提醒）
     month_restored = [False]    # 持久化月度状态是否已回填
+    OUTAGE_ALERT_AFTER_MS = 5 * 60 * 1000   # 中断持续超过 5 分钟才提醒
+    OUTAGE_RE_ALERT_MS = 30 * 60 * 1000     # 持续中断每 30 分钟重复提醒
 
     # 主循环：每轮拉取「预热窗（首轮）或自上次进度（后续）」的已确认分钟线，
     # 处理、镜像、持久化。重启时总是重建 21 天结构，仅对超出 last_bar_ms 的分钟启用。
@@ -463,10 +466,12 @@ async def main() -> None:
                         tide_alert(
                             "行情已恢复",
                             f"OKX 行情恢复并追平至 {datetime.fromtimestamp(last_ts / 1000, tz=UTC).isoformat()}，"
-                            f"共断网 {net_fail_count} 轮；错过窗口的信号已按过期跳过。",
+                            f"共断网约 {(time.time() * 1000 - outage_start_ms) / 60000:.0f} 分钟；"
+                            "错过窗口的信号已按过期跳过。",
                             email=True,
                         )
                     net_fail_count = 0
+                    outage_start_ms = 0
                     outage_alerted = False
                     if persisted_month is not None and not month_restored[0]:
                         rms = persisted_month["risk_month_start"]
@@ -486,14 +491,16 @@ async def main() -> None:
         except (httpx.HTTPError, OSError) as error:
             net_fail_count += 1
             now_ms = utc_ms()
-            should_alert = net_fail_count >= 3 and (
-                not outage_alerted or now_ms - last_outage_alert_ms >= 30 * 60 * 1000
+            if net_fail_count == 1:
+                outage_start_ms = now_ms
+            outage_ms = now_ms - outage_start_ms
+            should_alert = outage_ms >= OUTAGE_ALERT_AFTER_MS and (
+                not outage_alerted or now_ms - last_outage_alert_ms >= OUTAGE_RE_ALERT_MS
             )
             if should_alert:
-                minutes = net_fail_count * (args.poll_seconds / 60)
                 tide_alert(
                     "行情中断",
-                    f"runner 已连续 {net_fail_count} 轮（约 {minutes:.0f} 分钟）无法获取 OKX 行情，"
+                    f"runner 已约 {outage_ms / 60000:.0f} 分钟无法获取 OKX 行情，"
                     f"期间窗口将错过；网络恢复后自动追平。最近错误：{str(error)[:120]}",
                     email=True,
                 )

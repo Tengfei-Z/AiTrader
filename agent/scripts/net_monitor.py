@@ -33,6 +33,7 @@ OKX_TIME = "https://www.okx.com/api/v5/public/time"
 DOMESTIC = "https://www.baidu.com"
 INTL_CONTROL = "https://www.google.com"
 RE_ALERT_SECONDS = 30 * 60
+ALERT_CONFIRM_SECONDS = 5 * 60   # 故障持续超过 5 分钟才提醒（滤掉瞬时抖动）
 
 
 def probe(url: str, via_proxy: bool = False) -> bool:
@@ -86,11 +87,21 @@ def main() -> int:
 
     last_state = previous.get("state", "unknown")
     last_alert_ms = int(previous.get("last_alert_ms", 0))
-    should_alert = (
-        state != "OK" and state != last_state
-    ) or (
-        state != "OK" and last_state == state and now_ms - last_alert_ms >= RE_ALERT_SECONDS * 1000
-    )
+
+    if state != "OK":
+        # 故障开始（或延续）：down_since_ms 首次进入故障时打点
+        if last_state in ("OK", "unknown") or not previous.get("down_since_ms"):
+            previous["down_since_ms"] = now_ms
+        down_ms = now_ms - int(previous.get("down_since_ms"))
+        already_alerted_this_episode = (
+            last_state == state and previous.get("alerted_for_state") == state
+        )
+        should_alert = down_ms >= ALERT_CONFIRM_SECONDS * 1000 and (
+            not already_alerted_this_episode or now_ms - last_alert_ms >= RE_ALERT_SECONDS * 1000
+        )
+    else:
+        previous["down_since_ms"] = 0
+        should_alert = False
     down_minutes = (now_ms - int(previous.get("down_since_ms") or now_ms)) / 60000
     if should_alert:
         if state == "FULL_DOWN":
@@ -116,6 +127,7 @@ def main() -> int:
         "last_alert_ms": last_alert_ms if should_alert else previous.get("last_alert_ms", 0),
         "down_since_ms": previous.get("down_since_ms", 0),
         "last_probe_ms": now_ms,
+        "alerted_for_state": state if should_alert else previous.get("alerted_for_state"),
     })
     STATE_PATH.write_text(json.dumps(previous))
     return 0
